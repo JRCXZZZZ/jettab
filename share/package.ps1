@@ -21,8 +21,11 @@ foreach ($encoding in [Text.Encoding]::GetEncoding(28591), [Text.Encoding]::Unic
 }
 
 $zip = "$PSScriptRoot\JetTab.zip"
-Compress-Archive -Path $exe, "$PSScriptRoot\README.txt" -DestinationPath $zip -Force
+$version = [regex]::Match((Get-Content "$root\Cargo.toml" -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
+[IO.File]::WriteAllText("$root\target\share\VERSION", "$version`r`n")
+Copy-Item "$root\install.ps1" "$root\target\share\update.ps1" -Force   # what "jettab update" runs
+Compress-Archive -Path $exe, "$PSScriptRoot\README.txt", "$root\target\share\VERSION", "$root\target\share\update.ps1" -DestinationPath $zip -Force
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
 [IO.File]::WriteAllText("$zip.sha256", "$hash  JetTab.zip`n")
-Write-Host "Ready: $zip"
+Write-Host "Ready: $zip (version $version)"
 Write-Host "SHA-256: $hash"

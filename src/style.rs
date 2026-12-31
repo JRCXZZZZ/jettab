@@ -12,6 +12,8 @@ pub const BLACK: u32 = 0xFF10_1010;
 pub const GLASS: u32 = 0xB40C_0C0C;
 /// Thin edge of the panel and the island.
 pub const EDGE: u32 = 0x59FF_FFFF;
+/// Background of the menu: a bit darker, because it opens on top of other programs.
+pub const MENU: u32 = 0xE20C_0C0C;
 const INK: u32 = 0xA810_1010;
 const INK_SOFT: u32 = 0x7810_1010;
 const INK_LIGHT: u32 = 0xD0FF_FFFF;
@@ -34,7 +36,56 @@ pub struct Content<'a> {
     pub app: Option<(Option<&'a Icon>, &'a str)>,
 }
 
+/// The logo, two eyes and a mouth, traced from `logo/jettab-logo.png`. `r` is a square.
+pub fn logo(l: &Canvas, r: Rect, color: u32) {
+    let k = r.width() as f32 / 1024.0;
+    let part = |left: f32, top: f32, right: f32, bottom: f32, radius: f32| {
+        let px = |v: f32| (v * k).round() as i32;
+        let p = Rect::new(px(left), px(top), px(right), px(bottom));
+        l.fill(p.shift_by(r.left, r.top), radius * k, color);
+    };
+    part(22.0, 282.0, 298.0, 563.0, 70.0);
+    part(726.0, 282.0, 1003.0, 563.0, 70.0);
+    part(293.0, 642.0, 731.0, 726.0, 34.5);
+}
+
+/// Shades what is outside the work area (the taskbar), where nothing can go.
+pub fn outside(l: &Canvas, area: Rect, k: f32) {
+    let whole = Rect::new(0, 0, l.width, l.height);
+    for r in [
+        Rect {
+            bottom: area.top,
+            ..whole
+        },
+        Rect {
+            top: area.bottom,
+            ..whole
+        },
+        Rect {
+            right: area.left,
+            ..whole
+        },
+        Rect {
+            left: area.right,
+            ..whole
+        },
+    ] {
+        if r.area() > 0 {
+            l.fill(r, 0.0, 0xD80C_0C0C);
+            if r.width() > r.height() && r.height() as f32 > 20.0 * k {
+                l.text("Taskbar", r, 14.0 * k, Weight::Normal, GRAY);
+            }
+        }
+    }
+}
+
 pub fn zone(l: &Canvas, r: Rect, k: f32, c: Content, a: Look) {
+    body(l, r, k, a);
+    content(l, r, k, c, a);
+}
+
+/// The box, without what it says.
+pub fn body(l: &Canvas, r: Rect, k: f32, a: Look) {
     let radius = 8.0 * k;
     let (ink, stroke, thickness) = match a {
         Look::Normal => (INK, 0xE6FF_FFFF, 1.5),
@@ -48,6 +99,10 @@ pub fn zone(l: &Canvas, r: Rect, k: f32, c: Content, a: Look) {
         l.border(r, radius, 0xC010_1010, (thickness + 3.0) * k, false);
     }
     l.border(r, radius, stroke, thickness * k, a == Look::Hole);
+}
+
+/// What a zone says, in its center.
+pub fn content(l: &Canvas, r: Rect, k: f32, c: Content, a: Look) {
     let color = if a == Look::Selected { BLACK } else { WHITE };
     match c.app {
         Some(app) => with_app(l, r, k, c, app, color),
@@ -67,7 +122,7 @@ fn text_only(l: &Canvas, r: Rect, k: f32, c: Content, color: u32) {
     l.text(c.title, r.shift_by(0, -lift), size, Weight::Strong, color);
     if has_detail {
         let y = cy - lift + (size * 0.62) as i32;
-        let line = Rect::new(r.izq, y, r.der, y + (28.0 * k) as i32);
+        let line = Rect::new(r.left, y, r.right, y + (28.0 * k) as i32);
         l.text(c.detail, line, 17.0 * k, Weight::Normal, color);
     }
 }
@@ -93,7 +148,7 @@ fn with_app(
     if has_text {
         let text_row = |a: i32, height: f32| {
             let y = y + side + a;
-            Rect::new(r.izq + px(8.0), y, r.der - px(8.0), y + px(height))
+            Rect::new(r.left + px(8.0), y, r.right - px(8.0), y + px(height))
         };
         l.text(
             name,

@@ -3,9 +3,11 @@
 use crate::zones::Rect;
 use std::ffi::c_void;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, POINT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::*;
+use windows::Win32::UI::Shell::SHCreateMemStream;
+use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
 /// 32 bits per pixel with premultiplied alpha: what layered windows ask for.
 const PIXEL_FORMAT: i32 = 0x000E_200B;
@@ -27,6 +29,49 @@ pub struct Icon {
 }
 
 impl Icon {
+    /// Reads a PNG image kept inside the program.
+    pub fn from_png(png: &[u8]) -> Option<Self> {
+        unsafe {
+            let stream = SHCreateMemStream(Some(png))?;
+            let mut image: *mut GpBitmap = std::ptr::null_mut();
+            if GdipCreateBitmapFromStream(&stream, &mut image) != Ok {
+                return None;
+            }
+            let (mut w, mut h) = (0u32, 0u32);
+            GdipGetImageWidth(image.cast(), &mut w);
+            GdipGetImageHeight(image.cast(), &mut h);
+            let (width, height) = (w as i32, h as i32);
+            let l = Canvas::new(width, height);
+            let icon = l.map(|mut l| {
+                l.clear(0);
+                GdipDrawImageRectRectI(
+                    l.g,
+                    image.cast(),
+                    0,
+                    0,
+                    width,
+                    height,
+                    0,
+                    0,
+                    width,
+                    height,
+                    UnitPixel,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                );
+                let pixels = l.pixels().to_vec();
+                Self {
+                    width,
+                    height,
+                    pixels,
+                }
+            });
+            GdipDisposeImage(image.cast());
+            icon
+        }
+    }
+
     pub fn from_bitmap(b: HBITMAP) -> Option<Self> {
         let mut m = BITMAP::default();
         let size = std::mem::size_of::<BITMAP>() as i32;
@@ -60,6 +105,17 @@ impl Icon {
     }
 }
 
+/// The color multiplied by its opacity, as the images keep it.
+fn premultiplied(argb: u32) -> u32 {
+    faded(argb | 0xFF00_0000, (argb >> 24) as u8)
+}
+
+/// A premultiplied color at a fraction of its opacity, from 0 to 255.
+pub fn faded(color: u32, opacity: u8) -> u32 {
+    let part = |v: u8| ((u32::from(v) * u32::from(opacity) + 127) / 255) as u8;
+    u32::from_le_bytes(color.to_le_bytes().map(part))
+}
+
 /// Describes a 32-bit image. The negative height puts the first row at the top.
 fn header(width: i32, height: i32) -> BITMAPINFO {
     BITMAPINFO {
@@ -80,6 +136,7 @@ fn header(width: i32, height: i32) -> BITMAPINFO {
 pub enum Weight {
     Normal,
     Strong,
+    Bold,
 }
 
 pub struct Canvas {
@@ -192,12 +249,12 @@ impl Canvas {
             GdipFlush(self.g, FlushIntentionSync);
             let _ = BitBlt(
                 target,
-                r.izq,
+                r.left,
                 r.top,
                 r.width(),
                 r.height(),
                 self.hdc,
-                r.izq,
+                r.left,
                 r.top,
                 SRCCOPY,
             );
@@ -212,7 +269,7 @@ impl Canvas {
             GdipDrawImageRectRectI(
                 self.g,
                 img.cast(),
-                r.izq,
+                r.left,
                 r.top,
                 r.width(),
                 r.height(),
@@ -233,7 +290,7 @@ impl Canvas {
         let mut p = std::ptr::null_mut();
         GdipCreatePath(FillModeAlternate, &mut p);
         let (x, y, w, h) = (
-            r.izq as f32,
+            r.left as f32,
             r.top as f32,
             r.width() as f32,
             r.height() as f32,
@@ -247,7 +304,90 @@ impl Canvas {
         p
     }
 
+    /// Fills a rounded rectangle. GDI+ is slow with large areas, so it only draws the
+    /// parts with curves, at the top and the bottom; the rest is a plain tint.
     pub fn fill(&self, r: Rect, radius: f32, argb: u32) {
+        let curve = radius.ceil() as i32 + 1;
+        if r.height() <= curve * 4 || r.width() <= curve * 4 {
+            return self.fill_curved(r, radius, argb);
+        }
+        // Each end is a low figure cut in half: even when cut, GDI+ goes over all of it.
+        for (y, figure) in [
+            (
+                r.top,
+                Rect {
+                    bottom: r.top + curve * 2,
+                    ..r
+                },
+            ),
+            (
+                r.bottom - curve,
+                Rect {
+                    top: r.bottom - curve * 2,
+                    ..r
+                },
+            ),
+        ] {
+            unsafe {
+                GdipSetClipRectI(self.g, r.left, y, r.width(), curve, CombineModeReplace);
+            }
+            self.fill_curved(figure, radius, argb);
+        }
+        unsafe {
+            GdipResetClip(self.g);
+        }
+        let middle = Rect {
+            top: r.top + curve,
+            bottom: r.bottom - curve,
+            ..r
+        };
+        self.tint(middle, premultiplied(argb));
+    }
+
+    /// Mixes one color over a rectangle, four pixels at a time. The color comes already
+    /// multiplied by its opacity.
+    pub fn tint(&self, r: Rect, color: u32) {
+        use std::arch::x86_64::*;
+        let r = r.intersection(&Rect::new(0, 0, self.width, self.height));
+        if r.area() == 0 {
+            return;
+        }
+        let rest = 255 - (color >> 24) as i16;
+        // SAFETY: every 64-bit PC has these instructions, and `r` is clipped to the image,
+        // which has width*height pixels.
+        unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+            let _ = GdiFlush();
+            let (ink, keep) = (_mm_set1_epi32(color as i32), _mm_set1_epi16(rest));
+            let (zero, half) = (_mm_setzero_si128(), _mm_set1_epi16(128));
+            // v * keep / 255, rounded, without dividing.
+            let scale = |v: __m128i| {
+                let t = _mm_add_epi16(_mm_mullo_epi16(v, keep), half);
+                _mm_srli_epi16::<8>(_mm_add_epi16(t, _mm_srli_epi16::<8>(t)))
+            };
+            let mix = |p: __m128i| {
+                let low = scale(_mm_unpacklo_epi8(p, zero));
+                let high = scale(_mm_unpackhi_epi8(p, zero));
+                _mm_adds_epu8(ink, _mm_packus_epi16(low, high))
+            };
+            for y in r.top..r.bottom {
+                let row = self.bits.add((y * self.width + r.left) as usize);
+                let mut x = 0;
+                while x + 4 <= r.width() as usize {
+                    let p = row.add(x).cast::<__m128i>();
+                    _mm_storeu_si128(p, mix(_mm_loadu_si128(p)));
+                    x += 4;
+                }
+                while x < r.width() as usize {
+                    let p = row.add(x);
+                    *p = _mm_cvtsi128_si32(mix(_mm_cvtsi32_si128(*p as i32))) as u32;
+                    x += 1;
+                }
+            }
+        }
+    }
+
+    fn fill_curved(&self, r: Rect, radius: f32, argb: u32) {
         unsafe {
             let p = Self::outline(r, radius);
             let mut b = std::ptr::null_mut();
@@ -287,7 +427,7 @@ impl Canvas {
         use_font: impl FnOnce(*mut GpFont, *mut GpStringFormat) -> T,
     ) -> T {
         let name = match weight {
-            Weight::Normal => w!("Segoe UI"),
+            Weight::Normal | Weight::Bold => w!("Segoe UI"),
             Weight::Strong => w!("Segoe UI Semibold"),
         };
         let mut family = std::ptr::null_mut();
@@ -295,7 +435,12 @@ impl Canvas {
             GdipGetGenericFontFamilySansSerif(&mut family);
         }
         let (mut f, mut format) = (std::ptr::null_mut(), std::ptr::null_mut());
-        GdipCreateFont(family, size, FontStyleRegular.0, UnitPixel, &mut f);
+        let style = if weight == Weight::Bold {
+            FontStyleBold
+        } else {
+            FontStyleRegular
+        };
+        GdipCreateFont(family, size, style.0, UnitPixel, &mut f);
         // 0x1000 = a single line.
         GdipCreateStringFormat(0x1000, 0, &mut format);
         GdipSetStringFormatAlign(format, StringAlignmentCenter);
@@ -313,7 +458,7 @@ impl Canvas {
     pub fn text(&self, s: &str, r: Rect, size: f32, weight: Weight, argb: u32) {
         let s = HSTRING::from(s);
         let bounds = RectF {
-            X: r.izq as f32,
+            X: r.left as f32,
             Y: r.top as f32,
             Width: r.width() as f32,
             Height: r.height() as f32,
@@ -381,7 +526,7 @@ impl Canvas {
                 good &= GdipDrawImageRectRectI(
                     self.g,
                     img,
-                    r.izq,
+                    r.left,
                     r.top,
                     r.width(),
                     r.height(),
@@ -398,6 +543,77 @@ impl Canvas {
             GdipDisposeImageAttributes(attributes);
             GdipDisposeImage(img);
             good
+        }
+    }
+
+    /// Mixes in the part `from` of another image, placed at `(x, y)` without resizing it:
+    /// stretching costs three times more. `opacity` goes from 0 to 255.
+    pub fn blend(&self, other: &Canvas, from: Rect, (x, y): (i32, i32), opacity: u8) {
+        let how = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            SourceConstantAlpha: opacity,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+            ..Default::default()
+        };
+        let (w, h) = (from.width(), from.height());
+        unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+            GdipFlush(other.g, FlushIntentionSync);
+            let _ = AlphaBlend(
+                self.hdc, x, y, w, h, other.hdc, from.left, from.top, w, h, how,
+            );
+        }
+    }
+
+    /// This image `n` times smaller, each pixel the average of a block. Drawing big and
+    /// reducing gives much smoother curves.
+    pub fn reduced(&mut self, n: i32) -> Option<Self> {
+        let (width, height, big) = (self.width / n, self.height / n, self.width);
+        let mut l = Self::new(width, height)?;
+        let source = self.pixels();
+        let count = (n * n) as u32;
+        for (i, p) in l.pixels().iter_mut().enumerate() {
+            let (x, y) = (i as i32 % width * n, i as i32 / width * n);
+            let mut sum = [0u32; 4];
+            for row in y..y + n {
+                let start = (row * big + x) as usize;
+                for q in &source[start..start + n as usize] {
+                    for (s, v) in sum.iter_mut().zip(q.to_le_bytes()) {
+                        *s += u32::from(v);
+                    }
+                }
+            }
+            *p = u32::from_le_bytes(sum.map(|s| ((s + count / 2) / count) as u8));
+        }
+        Some(l)
+    }
+
+    /// Puts this image on a layered window, with its transparency.
+    pub fn present(&self, h: HWND) {
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+            ..Default::default()
+        };
+        let size = SIZE {
+            cx: self.width,
+            cy: self.height,
+        };
+        let source = POINT::default();
+        unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+            let _ = UpdateLayeredWindow(
+                h,
+                HDC::default(),
+                None,
+                Some(&size),
+                self.hdc,
+                Some(&source),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
         }
     }
 
@@ -444,6 +660,33 @@ impl Drop for Canvas {
             SelectObject(self.hdc, self.previous);
             let _ = DeleteObject(self.hbmp);
             let _ = DeleteDC(self.hdc);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both ways of filling must give the same color, or a line would show between them.
+    #[test]
+    fn fast_fill_looks_like_the_slow_one() {
+        assert!(start_gdiplus());
+        for back in [0xFFFF_FFFFu32, 0xFF20_4060, 0] {
+            for color in [0xA810_1010u32, 0xD0FF_FFFF, 0xFFFF_FFFF, 0x26FF_FFFF] {
+                let r = Rect::new(3, 5, 98, 95);
+                let mut slow = Canvas::new(101, 100).unwrap();
+                let mut fast = Canvas::new(101, 100).unwrap();
+                slow.clear(back);
+                fast.clear(back);
+                slow.fill_curved(r, 8.0, color);
+                fast.fill(r, 8.0, color);
+                for (i, (a, b)) in slow.pixels().iter().zip(fast.pixels()).enumerate() {
+                    let far = (a.to_le_bytes().iter().zip(b.to_le_bytes()))
+                        .any(|(a, b)| a.abs_diff(b) > 2);
+                    assert!(!far, "x={} y={}: {a:08X} {b:08X}", i % 101, i / 101);
+                }
+            }
         }
     }
 }

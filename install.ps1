@@ -3,6 +3,7 @@
 #
 # It downloads JetTab, checks the download, installs it for your user only (no
 # administrator needed), adds it to the Start menu and opens it.
+# To update it later: jettab update
 # To remove it: Settings > Apps > JetTab > Uninstall.
 
 & {
@@ -10,7 +11,55 @@
     $ProgressPreference = 'SilentlyContinue'   # the progress bar makes downloads very slow
     $repo = 'JRCXZZZZ/jettab'
 
-    $uninstaller = @'
+    # The command to type in PowerShell. It lives in its own folder because, next to
+    # JetTab.exe, Windows would find the program first. To update, it runs update.ps1: this
+    # same file, which comes in the zip and stays on the PC.
+    $command = @'
+@echo off
+setlocal
+if /i "%~1"=="update" goto update
+if /i "%~1"=="version" goto version
+if "%~1"=="" goto open
+echo.
+echo   jettab            open JetTab
+echo   jettab update     get the newest version
+echo   jettab version    show the version you have
+exit /b
+
+:open
+start "" "%~dp0..\JetTab.exe"
+exit /b
+
+:version
+type "%~dp0..\VERSION"
+exit /b
+
+:update
+set "JETTAB_UPDATE=1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\update.ps1" & exit /b
+'@
+
+    # Adds a folder to the PATH of this user, or takes it out. It keeps the rest exactly as
+    # it is, including entries with variables such as %USERPROFILE%.
+    $pathTool = @'
+function Set-JetTabPath($folder, [bool]$add) {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    try {
+        $old = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+        $parts = @($old -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ne $folder })
+        if ($add) { $parts += $folder }
+        $new = $parts -join ';'
+        if ($new -ne $old) {
+            $key.SetValue('Path', $new, 'ExpandString')
+            # Setting any variable this way tells the open programs to read them again.
+            [Environment]::SetEnvironmentVariable('JETTAB_REFRESH', $null, 'User')
+        }
+    } finally { $key.Close() }
+}
+'@
+
+    $uninstaller = $pathTool + @'
+
 # Removes JetTab. Your zones and settings are kept.
 $ErrorActionPreference = 'SilentlyContinue'
 $folder = $PSScriptRoot
@@ -25,7 +74,8 @@ $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 if ((Get-ItemProperty $run).JetTab -like "*$exe*") { Remove-ItemProperty $run -Name JetTab }
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Programs')) 'JetTab.lnk')
 Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\JetTab'
-foreach ($name in 'JetTab.exe', 'README.txt', 'uninstall.ps1') { Remove-Item (Join-Path $folder $name) -Force }
+Set-JetTabPath (Join-Path $folder 'bin') $false
+foreach ($name in 'JetTab.exe', 'README.txt', 'VERSION', 'update.ps1', 'bin\jettab.cmd', 'bin', 'uninstall.ps1') { Remove-Item (Join-Path $folder $name) -Force }
 Set-Location $env:TEMP
 if (-not (Get-ChildItem $folder -Force)) { Remove-Item $folder }
 
@@ -48,13 +98,21 @@ Start-Sleep -Seconds 3
             $source = "https://github.com/$repo/releases/latest/download"
         }
 
-        Write-Host 'Downloading JetTab...'
+        $folder = Join-Path $env:LOCALAPPDATA 'Programs\JetTab'
+        $exe = Join-Path $folder 'JetTab.exe'
+        $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\JetTab'
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         New-Item -ItemType Directory $temp | Out-Null
         $zip = Join-Path $temp 'JetTab.zip'
-        Invoke-WebRequest "$source/JetTab.zip" -OutFile $zip -UseBasicParsing
         Invoke-WebRequest "$source/JetTab.zip.sha256" -OutFile "$zip.sha256" -UseBasicParsing
         $expected = ((Get-Content "$zip.sha256" -Raw).Trim() -split '\s+')[0]
+        $have = (Get-ItemProperty $key -ErrorAction SilentlyContinue).Package
+        if ($env:JETTAB_UPDATE -and (Test-Path $exe) -and $have -eq $expected) {
+            Write-Host 'You already have the newest JetTab.' -ForegroundColor Green
+            return
+        }
+        Write-Host 'Downloading JetTab...'
+        Invoke-WebRequest "$source/JetTab.zip" -OutFile $zip -UseBasicParsing
         if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) {
             throw 'The download is damaged. Please try again.'
         }
@@ -63,8 +121,6 @@ Start-Sleep -Seconds 3
         if (-not (Test-Path $new)) { throw 'The download is incomplete. Please try again.' }
 
         Write-Host 'Installing...'
-        $folder = Join-Path $env:LOCALAPPDATA 'Programs\JetTab'
-        $exe = Join-Path $folder 'JetTab.exe'
         # Close any open copy first: Windows cannot replace a running program.
         Start-Process $new '--exit' -Wait
         $wait = 0
@@ -75,6 +131,15 @@ Start-Sleep -Seconds 3
         Copy-Item (Join-Path $temp 'files\*') $folder -Force
         Set-Content (Join-Path $folder 'uninstall.ps1') $uninstaller -Encoding UTF8
 
+        # The jettab command, ready in this window and in the ones you open later.
+        $bin = Join-Path $folder 'bin'
+        New-Item -ItemType Directory $bin -Force | Out-Null
+        # cmd needs Windows line endings to find its labels.
+        Set-Content (Join-Path $bin 'jettab.cmd') ($command -replace "`r?`n", "`r`n") -Encoding ASCII
+        . ([scriptblock]::Create($pathTool))
+        Set-JetTabPath $bin $true
+        if (($env:Path -split ';') -notcontains $bin) { $env:Path = "$($env:Path.TrimEnd(';'));$bin" }
+
         $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) 'JetTab.lnk'))
         $link.TargetPath = $exe
         $link.WorkingDirectory = $folder
@@ -82,10 +147,12 @@ Start-Sleep -Seconds 3
         $link.Save()
 
         # This makes it show up in Settings > Apps.
-        $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\JetTab'
+        $version = (Get-Content (Join-Path $folder 'VERSION') -Raw).Trim()
         New-Item $key -Force | Out-Null
         $values = @{
             DisplayName     = 'JetTab'
+            DisplayVersion  = $version
+            Package         = $expected
             DisplayIcon     = $exe
             InstallLocation = $folder
             UninstallString = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$folder\uninstall.ps1`""
@@ -95,8 +162,9 @@ Start-Sleep -Seconds 3
 
         Start-Process $exe
         Write-Host ''
-        Write-Host 'JetTab is ready!' -ForegroundColor Green
+        Write-Host "JetTab $version is ready!" -ForegroundColor Green
         Write-Host 'Press Alt + Q to draw your boxes. Look for the little face next to the clock.'
+        Write-Host 'To get new versions later, type: jettab update'
     } catch {
         Write-Host "JetTab was not installed: $($_.Exception.Message)" -ForegroundColor Red
     } finally {

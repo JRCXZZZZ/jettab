@@ -198,16 +198,16 @@ pub fn move_to(h: HWND, target: Rect) -> bool {
             }
             let margin = |v: i32| v.clamp(0, 64);
             let r = Rect::new(
-                target.izq - margin(visible.izq - total.izq),
+                target.left - margin(visible.left - total.left),
                 target.top - margin(visible.top - total.top),
-                target.der + margin(total.der - visible.der),
+                target.right + margin(total.right - visible.right),
                 target.bottom + margin(total.bottom - visible.bottom),
             );
             let options = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
             if SetWindowPos(
                 h,
                 HWND::default(),
-                r.izq,
+                r.left,
                 r.top,
                 r.width(),
                 r.height(),

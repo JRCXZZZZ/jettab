@@ -1,5 +1,7 @@
 //! What is kept between sessions: your zones and preferences, in a JSON file.
 
+use crate::island::Placement;
+use crate::plans::{self, Joint, Plan, Shelf};
 use crate::zones::Zone;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -23,6 +25,10 @@ pub struct Layout {
 #[serde(default)]
 pub struct Shortcuts {
     pub editor: String,
+    /// Opens the screen to move and resize the island.
+    pub island: String,
+    /// Opens the list of plans.
+    pub plans: String,
     #[serde(alias = "automatico")]
     pub automatic: String,
     #[serde(alias = "acomodar")]
@@ -39,6 +45,8 @@ impl Default for Shortcuts {
     fn default() -> Self {
         Self {
             editor: "alt+q".into(),
+            island: "alt+x".into(),
+            plans: "alt+a".into(),
             automatic: "alt+w".into(),
             arrange: "alt+e".into(),
             // Not "alt": Seelen UI and others keep Alt+number for themselves.
@@ -59,10 +67,20 @@ pub struct Config {
     pub gap: i32,
     #[serde(alias = "atajos")]
     pub shortcuts: Shortcuts,
+    /// Instructions and buttons of the screens that cover everything.
+    pub show_help: bool,
+    pub island: Placement,
     /// Programs that are never touched, for example "game.exe".
     #[serde(alias = "ignorar")]
     pub ignore: Vec<String>,
-    /// One layout per monitor, by its Windows identifier.
+    /// The saved arrangements of each monitor.
+    pub jetplans: BTreeMap<String, Shelf>,
+    /// The same as they were saved at first, all monitors together: only to read them.
+    #[serde(rename = "plans", skip_serializing)]
+    joint_plans: Vec<Option<Joint>>,
+    #[serde(rename = "active_plan", skip_serializing)]
+    joint_active: Option<usize>,
+    /// One layout per monitor, by its Windows identifier: what is in use now.
     #[serde(alias = "monitores")]
     pub monitors: BTreeMap<String, Layout>,
 }
@@ -73,7 +91,12 @@ impl Default for Config {
             automatic: false,
             gap: 8,
             shortcuts: Shortcuts::default(),
+            show_help: true,
+            island: Placement::default(),
             ignore: vec!["seelen-ui.exe".into()],
+            jetplans: BTreeMap::new(),
+            joint_plans: Vec::new(),
+            joint_active: None,
             monitors: BTreeMap::new(),
         }
     }
@@ -85,16 +108,43 @@ impl Config {
         // Notepad may save an invisible mark at the start.
         let mut c: Config = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
         c.gap = c.gap.clamp(0, 64);
-        for d in c.monitors.values_mut() {
+        c.island = c.island.fixed();
+        let mut all = std::mem::take(&mut c.jetplans);
+        all = all.into_iter().map(|(k, s)| (k, s.fixed())).collect();
+        let saved = all.values_mut().flat_map(|s| s.list.iter_mut().flatten());
+        let used = c.monitors.values_mut().map(|l| &mut l.zones);
+        for zones in saved.map(|p| &mut p.zones).chain(used) {
             let mut visited = Vec::new();
-            d.zones.retain(|z| {
+            zones.retain(|z| {
                 z.is_valid() && !visited.contains(&z.id) && {
                     visited.push(z.id);
                     true
                 }
             });
         }
+        c.jetplans = all;
         Ok(c)
+    }
+
+    /// Brings older settings up to date: plans that had all the monitors together, and
+    /// arrangements from before there were plans, which become the first one.
+    fn adopt(mut self) -> Self {
+        let joint = std::mem::take(&mut self.joint_plans);
+        let active = self.joint_active.take();
+        if self.jetplans.is_empty() {
+            self.jetplans = plans::split(&joint, active);
+        }
+        for (key, layout) in self.monitors.iter().filter(|m| !m.1.zones.is_empty()) {
+            let shelf = self.jetplans.entry(key.clone()).or_default();
+            if shelf.is_empty() {
+                shelf.list[0] = Some(Plan {
+                    zones: layout.zones.clone(),
+                    apps: Vec::new(),
+                });
+                shelf.active = Some(0);
+            }
+        }
+        self
     }
 
     pub fn load() -> Self {
@@ -105,7 +155,7 @@ impl Config {
         let Ok(text) = fs::read_to_string(&path) else {
             return Self::default();
         };
-        Self::parse(&text).unwrap_or_else(|_| {
+        Self::parse(&text).map(Self::adopt).unwrap_or_else(|_| {
             // Never overwrite a damaged file: it may hold hours of work worth recovering.
             let _ = fs::rename(&path, path.with_extension("damaged.json"));
             Self::default()
@@ -180,9 +230,9 @@ mod tests {
         let mut c = Config::default();
         let z = Zone {
             id: 3,
-            izq: 0.0,
+            left: 0.0,
             top: 0.0,
-            der: 1.0 / 3.0,
+            right: 1.0 / 3.0,
             bottom: 1.0,
         };
         c.monitors.insert(
@@ -196,6 +246,37 @@ mod tests {
             Config::parse(&serde_json::to_string(&c).unwrap()).unwrap(),
             c
         );
+    }
+
+    #[test]
+    fn the_arrangement_from_before_becomes_the_first_plan() {
+        let old =
+            r#"{"monitors":{"M":{"zones":[{"id":1,"left":0,"top":0,"right":1,"bottom":1}]}}}"#;
+        let c = Config::parse(old).unwrap().adopt();
+        let shelf = &c.jetplans["M"];
+        assert_eq!((shelf.list.len(), shelf.active), (plans::MAX, Some(0)));
+        assert_eq!(shelf.current().unwrap().zones, c.zones("M"));
+        assert_eq!(c.clone().adopt(), c, "only once");
+        // Without zones there is nothing to keep, and a missing plan cannot be in use.
+        let c = Config::parse(r#"{"jetplans":{"M":{"active":3}}}"#);
+        assert_eq!(c.unwrap().adopt().jetplans["M"], Shelf::default());
+    }
+
+    #[test]
+    fn plans_saved_with_all_the_monitors_together() {
+        let z = r#"{"zones":[{"id":1,"left":0,"top":0,"right":1,"bottom":1}]}"#;
+        let seat = r#"{"monitor":"B","zone":1,"program":"web.exe","title":"x"}"#;
+        let m = format!(r#"{{"A":{z},"B":{z}}}"#);
+        let old = format!(
+            r#"{{"monitors":{m},"active_plan":0,"plans":[{{"monitors":{m},"apps":[{seat}]}},null]}}"#
+        );
+        let c = Config::parse(&old).unwrap().adopt();
+        let apps = |key: &str| c.jetplans[key].current().unwrap().apps.len();
+        assert_eq!((apps("A"), apps("B")), (0, 1));
+        // Once saved, only the new way remains.
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(!text.contains("active_plan"));
+        assert_eq!(Config::parse(&text).unwrap().adopt(), c);
     }
 
     #[test]

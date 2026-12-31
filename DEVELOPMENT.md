@@ -59,9 +59,15 @@ Settings files written with the old Spanish names still work.
 | `model.rs` | Drawing rules: create, move, resize, undo |
 | `editor.rs` | The editor screen; passes mouse and keyboard to `model.rs` |
 | `island.rs` | The island with your open apps |
+| `plans.rs` | The saved arrangements (JetPlans) and their small drawing |
+| `switcher.rs` | The list of plans that opens with the shortcut |
+| `placer.rs` | The screen to move and resize the island |
+| `panel.rs` | Panel with instructions and buttons |
 | `apps.rs` | Open apps, with name and icon |
 | `engine.rs` | Decides which window goes in which zone |
 | `winctl.rs` | Recognizes and moves windows of other programs |
+| `menu.rs` | The menu next to the clock |
+| `motion.rs` | The animation when a zone is added or removed |
 | `overlay.rs` | The zones shown while dragging with Shift |
 | `shortcuts.rs` | Reads the shortcuts from the settings |
 | `background.rs` | Gets your wallpaper, including Wallpaper Engine |

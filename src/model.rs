@@ -12,15 +12,15 @@ pub struct Pane {
 /// Which edges are being resized. Two at once make a corner.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Edges {
-    pub izq: bool,
+    pub left: bool,
     pub top: bool,
-    pub der: bool,
+    pub right: bool,
     pub bottom: bool,
 }
 
 impl Edges {
     pub fn any_edge(&self) -> bool {
-        self.izq || self.top || self.der || self.bottom
+        self.left || self.top || self.right || self.bottom
     }
 }
 
@@ -111,18 +111,18 @@ fn snap_to(v: i32, lines: &[i32], reach: i32) -> i32 {
 
 fn side_value(r: &Rect, l: Side) -> i32 {
     match l {
-        Side::Left => r.izq,
+        Side::Left => r.left,
         Side::Top => r.top,
-        Side::Right => r.der,
+        Side::Right => r.right,
         Side::Bottom => r.bottom,
     }
 }
 
 fn put(r: &mut Rect, l: Side, v: i32) {
     match l {
-        Side::Left => r.izq = v,
+        Side::Left => r.left = v,
         Side::Top => r.top = v,
-        Side::Right => r.der = v,
+        Side::Right => r.right = v,
         Side::Bottom => r.bottom = v,
     }
 }
@@ -161,6 +161,26 @@ impl Model {
             .collect()
     }
 
+    /// Starts over with other zones, as if they had just been opened.
+    pub fn load(&mut self, zones: &[Zone]) {
+        self.cancel();
+        let pane = |z: &Zone| Pane {
+            id: z.id,
+            r: z.to_pixels(self.area),
+        };
+        self.panes = zones.iter().map(pane).collect();
+        self.initial = self.panes.clone();
+        let last = self.panes.iter().map(|p| p.id).max().unwrap_or(0);
+        self.next_id = self.next_id.max(last + 1);
+        self.history.clear();
+        self.sel = None;
+    }
+
+    /// What there is now counts as unchanged from here on.
+    pub fn settle(&mut self) {
+        self.initial = self.panes.clone();
+    }
+
     pub fn changed(&self) -> bool {
         self.panes != self.initial
     }
@@ -177,11 +197,11 @@ impl Model {
     pub fn hit_test(&self, x: i32, y: i32) -> Option<(usize, Edges)> {
         let g = self.grab;
         let edges = |r: &Rect| {
-            let inside = x >= r.izq - g && x < r.der + g && y >= r.top - g && y < r.bottom + g;
+            let inside = x >= r.left - g && x < r.right + g && y >= r.top - g && y < r.bottom + g;
             let mut b = Edges::default();
             if inside {
-                b.izq = (x - r.izq).abs() <= g;
-                b.der = !b.izq && (x - r.der).abs() <= g;
+                b.left = (x - r.left).abs() <= g;
+                b.right = !b.left && (x - r.right).abs() <= g;
                 b.top = (y - r.top).abs() <= g;
                 b.bottom = !b.top && (y - r.bottom).abs() <= g;
             }
@@ -205,11 +225,11 @@ impl Model {
     /// Lines that panes snap to: edges and center of the area, and the other panes.
     fn lines(&self, except: &[usize]) -> (Vec<i32>, Vec<i32>) {
         let (cx, cy) = self.area.center();
-        let mut xs = vec![self.area.izq, self.area.der, cx];
+        let mut xs = vec![self.area.left, self.area.right, cx];
         let mut ys = vec![self.area.top, self.area.bottom, cy];
         for (i, c) in self.panes.iter().enumerate() {
             if !except.contains(&i) {
-                xs.extend([c.r.izq, c.r.der]);
+                xs.extend([c.r.left, c.r.right]);
                 ys.extend([c.r.top, c.r.bottom]);
             }
         }
@@ -218,7 +238,7 @@ impl Model {
 
     fn clamp_to_area(&self, x: i32, y: i32) -> (i32, i32) {
         (
-            x.clamp(self.area.izq, self.area.der),
+            x.clamp(self.area.left, self.area.right),
             y.clamp(self.area.top, self.area.bottom),
         )
     }
@@ -279,8 +299,8 @@ impl Model {
     fn find_links(&self, i: usize, b: Edges) -> Vec<Link> {
         let mut links = Vec::new();
         for (enabled, own) in [
-            (b.izq, Side::Left),
-            (b.der, Side::Right),
+            (b.left, Side::Left),
+            (b.right, Side::Right),
             (b.top, Side::Top),
             (b.bottom, Side::Bottom),
         ] {
@@ -299,7 +319,7 @@ impl Model {
                     let facing = if matches!(side, Side::Left | Side::Right) {
                         c.r.top < r.bottom && c.r.bottom > r.top
                     } else {
-                        c.r.izq < r.der && c.r.der > r.izq
+                        c.r.left < r.right && c.r.right > r.left
                     };
                     let free = !visited.iter().any(|(k, _)| *k == j);
                     if free && facing && side_value(&c.r, its) == line {
@@ -353,9 +373,9 @@ impl Model {
                         .min_by_key(|d| d.abs())
                         .unwrap_or(0)
                 };
-                r = r.shift_by(best([r.izq, r.der], &xs), best([r.top, r.bottom], &ys));
+                r = r.shift_by(best([r.left, r.right], &xs), best([r.top, r.bottom], &ys));
                 r = r.shift_by(
-                    (a.izq - r.izq).max(0) + (a.der - r.der).min(0),
+                    (a.left - r.left).max(0) + (a.right - r.right).min(0),
                     (a.top - r.top).max(0) + (a.bottom - r.bottom).min(0),
                 );
                 self.panes[pane].r = r;
@@ -372,7 +392,7 @@ impl Model {
                     under_point(&other_rects, x, y)
                 };
                 if swap_with.is_none() && !free {
-                    self.mark_guides(&xs, &ys, &[r.izq, r.der], &[r.top, r.bottom]);
+                    self.mark_guides(&xs, &ys, &[r.left, r.right], &[r.top, r.bottom]);
                 }
                 self.action = Action::Moving {
                     pane,
@@ -395,8 +415,8 @@ impl Model {
                 let original = originals[pane].r;
                 let (mut gx, mut gy) = (Vec::new(), Vec::new());
                 for (enabled, side) in [
-                    (edges.izq, Side::Left),
-                    (edges.der, Side::Right),
+                    (edges.left, Side::Left),
+                    (edges.right, Side::Right),
                     (edges.top, Side::Top),
                     (edges.bottom, Side::Bottom),
                 ] {
@@ -437,14 +457,14 @@ impl Model {
     /// Prevents leaving the area or making a pane (or its neighbor) too small.
     fn limit(&self, pane: usize, side: Side, v: i32) -> i32 {
         let (mut min, mut max) = match side {
-            Side::Left | Side::Right => (self.area.izq, self.area.der),
+            Side::Left | Side::Right => (self.area.left, self.area.right),
             Side::Top | Side::Bottom => (self.area.top, self.area.bottom),
         };
         let m = self.minimum;
         let mut apply = |r: &Rect, l: Side| match l {
-            Side::Left => max = max.min(r.der - m),
+            Side::Left => max = max.min(r.right - m),
             Side::Top => max = max.min(r.bottom - m),
-            Side::Right => min = min.max(r.izq + m),
+            Side::Right => min = min.max(r.left + m),
             Side::Bottom => min = min.max(r.top + m),
         };
         apply(&self.panes[pane].r, side);
@@ -639,7 +659,7 @@ mod tests {
         draw(&mut m, (0, 0), (300, 300));
         draw(&mut m, (550, 420), (750, 620));
         drag_by(&mut m, (650, 520), (408, 520));
-        assert_eq!(m.panes[1].r.izq, 300);
+        assert_eq!(m.panes[1].r.left, 300);
     }
 
     #[test]
@@ -654,7 +674,7 @@ mod tests {
     fn resizing_a_shared_edge_moves_both() {
         let mut m = halves();
         drag_by(&mut m, (500, 400), (650, 400));
-        assert_eq!((m.panes[0].r.der, m.panes[1].r.izq), (650, 650));
+        assert_eq!((m.panes[0].r.right, m.panes[1].r.left), (650, 650));
     }
 
     #[test]
@@ -668,7 +688,7 @@ mod tests {
         assert_eq!(
             m.panes
                 .iter()
-                .map(|c| (c.r.izq, c.r.der))
+                .map(|c| (c.r.left, c.r.right))
                 .collect::<Vec<_>>(),
             [(0, 650), (650, 1000), (650, 1000)]
         );
@@ -683,7 +703,7 @@ mod tests {
         }
         m.sel = Some(0);
         drag_by(&mut m, (500, 200), (650, 200));
-        let edges: Vec<_> = m.panes.iter().map(|c| (c.r.izq, c.r.der)).collect();
+        let edges: Vec<_> = m.panes.iter().map(|c| (c.r.left, c.r.right)).collect();
         assert_eq!(edges, [(0, 650), (0, 500), (650, 1000), (500, 1000)]);
     }
 
@@ -691,7 +711,7 @@ mod tests {
     fn resizing_respects_the_neighbor_minimum() {
         let mut m = halves();
         drag_by(&mut m, (499, 400), (990, 400));
-        assert_eq!((m.panes[0].r.der, m.panes[1].r.width()), (910, 90));
+        assert_eq!((m.panes[0].r.right, m.panes[1].r.width()), (910, 90));
     }
 
     #[test]

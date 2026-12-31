@@ -25,8 +25,8 @@ pub fn from_rect(r: RECT) -> Rect {
 
 /// Turns Windows text (zero-terminated UTF-16) into Rust text.
 pub fn text(w: &[u16]) -> String {
-    let fin = w.iter().position(|&c| c == 0).unwrap_or(w.len());
-    String::from_utf16_lossy(&w[..fin])
+    let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+    String::from_utf16_lossy(&w[..end])
 }
 
 unsafe extern "system" fn collect_handle(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
@@ -76,6 +76,6 @@ pub fn list_all() -> Vec<Monitor> {
             });
         }
     }
-    monitors.sort_by_key(|m| (m.total.izq, m.total.top));
+    monitors.sort_by_key(|m| (m.total.left, m.total.top));
     monitors
 }

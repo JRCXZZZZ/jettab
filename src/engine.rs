@@ -5,6 +5,7 @@ use crate::config::{Config, Layout};
 use crate::editor::Saved;
 use crate::monitors::{self, Monitor};
 use crate::overlay::Overlay;
+use crate::plans::{Open, Seat};
 use crate::winctl;
 use crate::zones::{neighbor, under_point, with_gap, Direction, Rect};
 use std::collections::{HashMap, HashSet};
@@ -256,7 +257,7 @@ impl Engine {
             return true;
         }
         let r = winctl::rect(h);
-        if (r.izq - a.origin.izq).abs() + (r.top - a.origin.top).abs() > 8 {
+        if (r.left - a.origin.left).abs() + (r.top - a.origin.top).abs() > 8 {
             self.slots.remove(&key_of(h));
             self.floating.insert(key_of(h));
         }
@@ -449,20 +450,79 @@ impl Engine {
 
     /// Applies what was decided in the editor. Returns the apps that refused to move.
     pub fn apply(&mut self, saved: Saved) -> Vec<HWND> {
-        for r in saved.layouts {
-            if r.zones.is_empty() {
-                self.cfg.monitors.remove(&r.key);
-            } else {
-                let d = Layout {
-                    display: r.name,
-                    zones: r.zones,
-                };
-                self.cfg.monitors.insert(r.key, d);
+        self.cfg.monitors = saved.monitors;
+        self.cfg.jetplans = saved.jetplans;
+        self.settle(saved.apps)
+    }
+
+    /// Goes to a saved plan of one display: its zones, and every open app to its seat.
+    /// The other displays stay as they are. Returns the apps that refused to move.
+    pub fn use_plan(&mut self, monitor: &str, i: usize) -> Vec<HWND> {
+        let shelf = self.cfg.jetplans.get(monitor);
+        let Some(plan) = shelf.and_then(|s| s.list.get(i).cloned().flatten()) else {
+            return Vec::new();
+        };
+        let windows = apps::windows(&self.cfg.ignore);
+        let open: Vec<Open> = windows
+            .iter()
+            .map(|h| Open {
+                program: apps::program(*h),
+                title: winctl::title(*h),
+            })
+            .collect();
+        self.remember_seats(monitor, &windows, &open);
+        let seats = plan.seats(&open);
+        let display = self.monitors.iter().find(|m| m.key == monitor);
+        let layout = Layout {
+            display: display.map_or(String::new(), |m| m.name.clone()),
+            zones: plan.zones,
+        };
+        self.cfg.monitors.insert(monitor.to_string(), layout);
+        if let Some(shelf) = self.cfg.jetplans.get_mut(monitor) {
+            shelf.active = Some(i);
+        }
+        let mut moving = Vec::new();
+        for (h, seat) in windows.into_iter().zip(seats) {
+            let here = self.slots.get(&key_of(h)).is_some_and(|s| s.key == monitor);
+            if here || seat.is_some() {
+                // Nobody was taken out by hand: the ones without a seat can be arranged.
+                self.slots.remove(&key_of(h));
+                self.floating.remove(&key_of(h));
+                let slot = seat.map(|id| Slot {
+                    key: monitor.to_string(),
+                    id,
+                });
+                moving.push((h, slot));
             }
         }
+        self.settle(moving)
+    }
+
+    /// The first plan comes from before there were plans, so it has no apps: before
+    /// leaving it, keep the ones that are in place.
+    fn remember_seats(&mut self, monitor: &str, windows: &[HWND], open: &[Open]) {
+        let shelf = self.cfg.jetplans.get_mut(monitor);
+        let plan = shelf.and_then(|s| s.list.get_mut(s.active?)?.as_mut());
+        let Some(plan) = plan.filter(|p| p.apps.is_empty()) else {
+            return;
+        };
+        let seated = windows.iter().zip(open);
+        let seats = seated.filter_map(|(h, o)| {
+            let slot = self.slots.get(&key_of(*h)).filter(|s| s.key == monitor);
+            slot.map(|s| Seat {
+                zone: s.id,
+                program: o.program.clone(),
+                title: o.title.clone(),
+            })
+        });
+        plan.reseat(open, seats.collect());
+    }
+
+    /// Gives every app its new slot. Returns the ones that refused to move.
+    fn settle(&mut self, all: Vec<(HWND, Option<Slot>)>) -> Vec<HWND> {
         // Release them all first: if two swapped places, they do not get in each other's way.
         let mut place = Vec::new();
-        for (h, new) in saved.apps {
+        for (h, new) in all {
             let before = self.slots.remove(&key_of(h));
             match new {
                 Some(s) => place.push((h, s)),

@@ -13,12 +13,18 @@ mod config;
 mod editor;
 mod engine;
 mod island;
+mod menu;
 mod model;
 mod monitors;
+mod motion;
 mod overlay;
+mod panel;
+mod placer;
+mod plans;
 mod shortcuts;
 mod startup;
 mod style;
+mod switcher;
 mod winctl;
 mod zones;
 
@@ -54,9 +60,12 @@ const AUTO: usize = 2;
 const ARRANGE: usize = 3;
 const STARTUP: usize = 4;
 const EXIT: usize = 5;
+const ISLAND: usize = 6;
+const HELP: usize = 7;
+const PLANS: usize = 8;
 const ARROW: usize = 10; // 10..=13
 const ZONE: usize = 20; // 21..=29
-const GAP: usize = 100; // 100 + pixels
+const GAP: usize = menu::FIRST_CHOICE; // 100 + pixels
 
 thread_local! {
     static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
@@ -112,6 +121,9 @@ fn main() {
         }
         editor::register_class();
         overlay::register_class();
+        menu::register_class();
+        placer::register_class();
+        switcher::register_class();
         let module = GetModuleHandleW(None).unwrap_or_default();
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(window_proc),
@@ -238,6 +250,8 @@ fn register_shortcuts(h: HWND, a: &config::Shortcuts) -> Vec<String> {
     let mut failed = Vec::new();
     for (id, text) in [
         (EDIT, &a.editor),
+        (ISLAND, &a.island),
+        (PLANS, &a.plans),
         (AUTO, &a.automatic),
         (ARRANGE, &a.arrange),
     ] {
@@ -296,13 +310,11 @@ fn mask_alt() {
 
 // ------------------------------------------------------------------------ icon and menu
 
-/// The logo, two eyes and a mouth, traced from `logo/jettab-logo.png`.
+/// The logo on its own, at full size.
 fn logo(color: u32) -> Option<canvas::Canvas> {
     let mut l = canvas::Canvas::new(1024, 1024)?;
     l.clear(0);
-    l.fill(Rect::new(22, 282, 298, 563), 70.0, color);
-    l.fill(Rect::new(726, 282, 1003, 563), 70.0, color);
-    l.fill(Rect::new(293, 642, 731, 726), 34.5, color);
+    style::logo(&l, Rect::new(0, 0, 1024, 1024), color);
     Some(l)
 }
 
@@ -360,53 +372,41 @@ fn set_tray_icon(action: NOTIFY_ICON_MESSAGE, balloon: Option<&str>) {
     let _ = unsafe { Shell_NotifyIconW(action, &d) };
 }
 
-fn menu(h: HWND) {
-    let Some((auto, sep, keys)) =
-        with_state(|m| (m.cfg.automatic, m.cfg.gap, m.cfg.shortcuts.clone()))
-    else {
-        return;
+fn menu_rows() -> Vec<menu::Row> {
+    use menu::Row;
+    let Some((auto, gap, help, keys)) = with_state(|m| {
+        let c = &m.cfg;
+        (c.automatic, c.gap, c.show_help, c.shortcuts.clone())
+    }) else {
+        return Vec::new();
     };
-    let vkey = |a: &str| shortcuts::parse(a).map_or(String::new(), |a| format!("\t{}", a.name));
-    let check = |si: bool| if si { MF_CHECKED } else { MF_UNCHECKED };
-    unsafe {
-        let (Ok(m), Ok(s)) = (CreatePopupMenu(), CreatePopupMenu()) else {
-            return;
-        };
-        let add = |m: HMENU, options: MENU_ITEM_FLAGS, id: usize, t: &str| {
-            let _ = AppendMenuW(m, options, id, &HSTRING::from(t));
-        };
-        for v in [0, 4, 8, 12, 16, 24] {
-            add(s, check(v == sep), GAP + v as usize, &format!("{v} pixels"));
-        }
-        add(
-            m,
-            MF_STRING,
-            EDIT,
-            &format!("Draw zones…{}", vkey(&keys.editor)),
-        );
-        add(
-            m,
-            check(auto),
-            AUTO,
-            &format!("Auto-arrange{}", vkey(&keys.automatic)),
-        );
-        add(
-            m,
-            MF_STRING,
-            ARRANGE,
-            &format!("Arrange all now{}", vkey(&keys.arrange)),
-        );
-        add(m, MF_POPUP, s.0 as usize, "Gap between windows");
-        add(m, MF_SEPARATOR, 0, "");
-        add(m, check(startup::enabled()), STARTUP, "Start with Windows");
-        add(m, MF_STRING, EXIT, "Exit");
-        let mut p = POINT::default();
-        let _ = GetCursorPos(&mut p);
-        // Without this the menu does not close when you click elsewhere.
-        let _ = SetForegroundWindow(h);
-        let r = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, h, None);
-        let _ = DestroyMenu(m);
-        execute(r.0 as usize);
+    let name = |s: &str| shortcuts::parse(s).map_or(String::new(), |s| s.name);
+    let gaps = [0, 4, 8, 12, 16, 24]
+        .map(|v| (GAP + v as usize, v.to_string(), v == gap))
+        .to_vec();
+    vec![
+        Row::Title,
+        Row::Action(EDIT, "Draw zones", name(&keys.editor)),
+        Row::Action(ISLAND, "JetDeck", name(&keys.island)),
+        Row::Action(PLANS, "JetPlans", name(&keys.plans)),
+        Row::Switch(AUTO, "Auto-arrange", name(&keys.automatic), auto),
+        Row::Action(ARRANGE, "Arrange all now", name(&keys.arrange)),
+        Row::Choices("Gap between windows", gaps),
+        Row::Line,
+        Row::Switch(
+            STARTUP,
+            "Start with Windows",
+            String::new(),
+            startup::enabled(),
+        ),
+        Row::Switch(HELP, "Show help panel", String::new(), help),
+        Row::Action(EXIT, "Exit", String::new()),
+    ]
+}
+
+fn open_menu(h: HWND) {
+    if let Some((monitor, at)) = monitor_here() {
+        menu::open(h, &monitor, at, menu_rows());
     }
 }
 
@@ -419,7 +419,51 @@ fn save() {
     }
 }
 
+/// The monitor where the mouse is, and where exactly.
+fn monitor_here() -> Option<(monitors::Monitor, (i32, i32))> {
+    let mut p = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut p) };
+    let monitor = with_state(|m| {
+        let here = m.monitors.iter().find(|m| m.total.contains(p.x, p.y));
+        here.or(m.monitors.first()).cloned()
+    });
+    Some((monitor??, (p.x, p.y)))
+}
+
+fn open_switcher() {
+    if switcher::is_open() {
+        return switcher::next();
+    }
+    // The plans are those of the display where the mouse is.
+    if let Some((here, _)) = monitor_here() {
+        let shelf = with_state(|m| m.cfg.jetplans.get(&here.key).cloned());
+        switcher::open(MAIN.get(), &here, shelf.flatten().unwrap_or_default());
+    }
+}
+
+fn tell_failed(failed: Vec<HWND>) {
+    if !failed.is_empty() {
+        let names: Vec<String> = failed.into_iter().map(winctl::title).collect();
+        let t = format!(
+            "Could not move: {}. Is it running as administrator?",
+            names.join(", ")
+        );
+        set_tray_icon(NIM_MODIFY, Some(&t));
+    }
+}
+
+fn open_placer() {
+    if let Some((monitors, cfg, apps)) =
+        with_state(|m| (m.monitors.clone(), m.cfg.clone(), m.apps()))
+    {
+        placer::open(MAIN.get(), &monitors, &cfg, apps);
+    }
+}
+
 fn open_editor() {
+    if placer::is_open() {
+        return;
+    }
     if editor::is_open() {
         editor::bring_to_front();
         return;
@@ -433,13 +477,15 @@ fn open_editor() {
 
 fn execute(order: usize) {
     // With the editor open, windows are not moved behind its back.
-    if editor::is_open() && !matches!(order, 0 | EDIT | EXIT) {
+    let covered = editor::is_open() || placer::is_open();
+    if covered && !matches!(order, 0 | EDIT | EXIT) {
         return;
     }
     match order {
         EDIT => open_editor(),
         AUTO => {
             if with_state(|m| m.no_zones()) == Some(true) {
+                menu::close(); // the notification would cover it
                 set_tray_icon(NIM_MODIFY, Some("Draw at least one zone first."));
                 return;
             }
@@ -450,10 +496,17 @@ fn execute(order: usize) {
             } else {
                 "Auto-arrange off"
             };
-            set_tray_icon(NIM_MODIFY, Some(t));
+            // With the menu open its switch already shows it, and the notification would cover it.
+            set_tray_icon(NIM_MODIFY, (!menu::is_open()).then_some(t));
         }
         ARRANGE => {
             with_state(Engine::arrange_all);
+        }
+        ISLAND => open_placer(),
+        PLANS => open_switcher(),
+        HELP => {
+            with_state(|m| m.cfg.show_help = !m.cfg.show_help);
+            save();
         }
         STARTUP => {
             if !startup::set_enabled(!startup::enabled()) {
@@ -462,6 +515,7 @@ fn execute(order: usize) {
         }
         EXIT => {
             editor::close();
+            placer::close();
             let _ = unsafe { DestroyWindow(MAIN.get()) };
         }
         10..=13 => {
@@ -491,15 +545,25 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     match msg {
         MSG_TRAY => match l.0 as u32 {
             WM_LBUTTONUP => open_editor(),
-            WM_RBUTTONUP => menu(h),
+            WM_RBUTTONUP => open_menu(h),
             _ => {}
         },
         MSG_WINDOW => handle_window(w.0 as u32, HWND(l.0 as *mut _)),
         MSG_OPEN_EDITOR => open_editor(),
+        menu::MSG_MENU => {
+            execute(w.0);
+            if menu::is_open() {
+                menu::update(menu_rows());
+            }
+        }
         MSG_ICON => set_tray_icon(NIM_ADD, None),
         MSG_DISPLAYS => {
             set_tray_icon(NIM_MODIFY, None); // in case the Windows theme changed
-            if with_state(Engine::check_displays) == Some(true) && editor::is_open() {
+            let changed = with_state(Engine::check_displays) == Some(true);
+            if changed {
+                placer::close();
+            }
+            if changed && editor::is_open() {
                 // The editor's measurements are no longer valid.
                 editor::close();
                 message(
@@ -507,17 +571,23 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 );
             }
         }
+        switcher::MSG_PLAN => {
+            if let Some((monitor, plan)) = switcher::take_choice() {
+                let failed = with_state(|m| m.use_plan(&monitor, plan)).unwrap_or_default();
+                save();
+                tell_failed(failed);
+            }
+        }
+        placer::MSG_PLACED => {
+            if let Some(p) = placer::take_result() {
+                with_state(|m| m.cfg.island = p);
+                save();
+            }
+        }
         editor::MSG_SAVED => {
             let failed_windows = with_state(|m| m.apply(editor::take_result())).unwrap_or_default();
             save();
-            if !failed_windows.is_empty() {
-                let t: Vec<String> = failed_windows.into_iter().map(winctl::title).collect();
-                let t = format!(
-                    "Could not move: {}. Is it running as administrator?",
-                    t.join(", ")
-                );
-                set_tray_icon(NIM_MODIFY, Some(&t));
-            }
+            tell_failed(failed_windows);
         }
         WM_TIMER if w.0 == TIMER_DRAG => {
             with_state(Engine::drag_tick);
@@ -529,11 +599,12 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         }
         WM_SYSKEYDOWN | WM_SYSKEYUP => {}
         WM_HOTKEY => {
-            if w.0 == EDIT {
+            if matches!(w.0, EDIT | ISLAND) {
                 // Come to the front right now, while Windows allows it for having received the
                 // shortcut. The editor then starts with the keyboard and releasing Alt affects no one.
                 let _ = SetForegroundWindow(h);
-            } else {
+            } else if w.0 != PLANS {
+                // The list of plans takes the keyboard itself and gives it back later.
                 mask_alt();
             }
             execute(w.0);

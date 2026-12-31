@@ -16,7 +16,7 @@ pub struct Shortcut {
 pub fn parse(text: &str) -> Option<Shortcut> {
     let mut modifiers = HOT_KEY_MODIFIERS(0);
     let mut vkey = None;
-    let mut partes = Vec::new();
+    let mut parts = Vec::new();
     for p in text.split('+').map(|p| p.trim().to_lowercase()) {
         let (bit, name) = match p.as_str() {
             "ctrl" => (MOD_CONTROL, "Ctrl"),
@@ -29,17 +29,17 @@ pub fn parse(text: &str) -> Option<Shortcut> {
                     return None;
                 }
                 vkey = Some(VIRTUAL_KEY(u16::from(c)));
-                partes.push(char::from(c).to_string());
+                parts.push(char::from(c).to_string());
                 continue;
             }
         };
         modifiers |= bit;
-        partes.push(name.into());
+        parts.push(name.into());
     }
     (modifiers.0 != 0).then(|| Shortcut {
         modifiers,
         vkey,
-        name: partes.join("+"),
+        name: parts.join("+"),
     })
 }
 

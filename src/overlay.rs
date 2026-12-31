@@ -7,7 +7,6 @@ use crate::style::{self, Content, Look};
 use crate::zones::{with_gap, Rect};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HDC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -51,7 +50,7 @@ impl Overlay {
                 CLASS,
                 w!("JetTab: zones"),
                 WS_POPUP,
-                t.izq,
+                t.left,
                 t.top,
                 t.width(),
                 t.height(),
@@ -83,7 +82,7 @@ impl Overlay {
         let mut order: Vec<usize> = (0..self.zones.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(self.zones[i].area()));
         for i in order {
-            let r = with_gap(self.zones[i], t, self.gap).shift_by(-t.izq, -t.top);
+            let r = with_gap(self.zones[i], t, self.gap).shift_by(-t.left, -t.top);
             let a = if selected == Some(i) {
                 Look::Selected
             } else {
@@ -101,29 +100,8 @@ impl Overlay {
                 a,
             );
         }
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-            ..Default::default()
-        };
-        let size = SIZE {
-            cx: t.width(),
-            cy: t.height(),
-        };
-        let source = POINT::default();
+        self.canvas.present(self.hwnd);
         unsafe {
-            let _ = UpdateLayeredWindow(
-                self.hwnd,
-                HDC::default(),
-                None,
-                Some(&size),
-                self.canvas.hdc,
-                Some(&source),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
     }

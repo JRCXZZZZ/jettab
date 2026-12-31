@@ -6,15 +6,20 @@
 
 use crate::apps::App;
 use crate::background;
-use crate::canvas::{Canvas, Icon, Weight};
-use crate::config::Config;
+use crate::canvas::{Canvas, Icon};
+use crate::config::{Config, Layout};
 use crate::engine::Slot;
-use crate::island::{self, Arrangement, Island};
+use crate::island::{self, Arrangement, Island, Placement};
 use crate::model::{Action, Edges, Guide, Model, Pane};
 use crate::monitors::{from_rect, Monitor};
+use crate::motion::{self, Motion};
+use crate::panel;
+use crate::plans::{Open, Plan, Seat, Shelf};
 use crate::style::{self, Content, Look};
-use crate::zones::{under_point, with_gap, Rect, Zone};
+use crate::winctl;
+use crate::zones::{under_point, with_gap, Rect};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -26,16 +31,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const MSG_SAVED: u32 = WM_APP + 10;
 const CLASS: PCWSTR = w!("JetTabEditor");
 const TIMER_ISLAND: usize = 1;
-
-pub struct MonitorResult {
-    pub key: String,
-    pub name: String,
-    pub zones: Vec<Zone>,
-}
+const TIMER_MOTION: usize = 2;
 
 #[derive(Default)]
 pub struct Saved {
-    pub layouts: Vec<MonitorResult>,
+    /// What is in use now: the zones of every display, even unplugged ones.
+    pub monitors: BTreeMap<String, Layout>,
+    pub jetplans: BTreeMap<String, Shelf>,
     /// Every app that was shown and the zone it got.
     pub apps: Vec<(HWND, Option<Slot>)>,
 }
@@ -52,16 +54,13 @@ enum Button {
 #[derive(Clone, Copy, PartialEq)]
 enum Order {
     Nothing,
-    Repaint,
     Save,
     Exit,
 }
 
 #[derive(PartialEq)]
 struct Appearance {
-    shows_panel: bool,
     hovered: Option<usize>,
-    button: Option<Button>,
     panes: Vec<Pane>,
     guides: Vec<Guide>,
     sel: Option<usize>,
@@ -69,6 +68,22 @@ struct Appearance {
     swap_with: Option<usize>,
     /// App that would drop here, and on which pane.
     arriving: Option<(usize, usize)>,
+    /// Pane being moved and the spot it left.
+    left: Option<(usize, Rect)>,
+    slots: Vec<Option<Slot>>,
+}
+
+/// The same for what floats on top: the panel and the island. They are small, so a change
+/// here does not need the zones to be drawn again.
+#[derive(PartialEq)]
+struct Floating {
+    shows_panel: bool,
+    button: Option<Button>,
+    app: Option<usize>,
+    /// Plan under the mouse, whether the folder is open and which plans there are.
+    plan: Option<(usize, bool)>,
+    folder: bool,
+    plans: (Option<usize>, Vec<bool>),
 }
 
 /// An app being carried from the island to a zone. The position is in desktop
@@ -85,8 +100,8 @@ struct View {
     hwnd: HWND,
     monitor: Monitor,
     background: Canvas,
-    /// Wallpaper, zones and panel already drawn. The island is painted on top without
-    /// redoing this, so its animation stays smooth even on a 4K display.
+    /// Wallpaper and zones already drawn. The panel, the island and the animations are
+    /// painted on top without redoing this, so they are cheap even on a 4K display.
     base: Canvas,
     base_dirty: bool,
     canvas: Canvas,
@@ -95,6 +110,76 @@ struct View {
     model: Model,
     buttons: Vec<(Rect, Button)>,
     pointer: Option<(i32, i32)>,
+    /// Panes as they were last drawn, to notice which ones are new or gone.
+    shown: Option<Vec<Shown>>,
+    motions: Vec<Motion>,
+    /// The panel and the closed island, already drawn. Their texts are the slowest thing
+    /// to paint and they are the same in every frame of an animation.
+    panel: Option<(PanelLook, Canvas, Buttons)>,
+    closed_island: Option<(Option<usize>, Canvas)>,
+    /// The panel moves up when the island is where it usually goes.
+    panel_on_top: bool,
+    /// Goes up with every change of plan: its zones are other zones, even with equal ids.
+    round: u32,
+    /// Apps and zones of this display when the plan was opened.
+    initial_seats: Vec<(usize, u32)>,
+}
+
+type Buttons = Vec<(Rect, Button)>;
+
+/// What changes the look of the panel: no zones yet, and the button under the mouse.
+type PanelLook = (bool, Option<Button>);
+
+/// A pane at rest: enough to draw it again after it is gone.
+struct Shown {
+    id: u32,
+    area: Rect,
+    title: String,
+    detail: String,
+    app: Option<(Option<Rc<Icon>>, String)>,
+    look: Look,
+}
+
+impl Shown {
+    fn content(&self) -> Content<'_> {
+        let app = self.app.as_ref();
+        Content {
+            title: &self.title,
+            detail: &self.detail,
+            app: app.map(|(icon, name)| (icon.as_deref(), name.as_str())),
+        }
+    }
+
+    /// Draws it once, on its own, for the animation.
+    fn motion(&self, appears: bool, k: f32) -> Option<Motion> {
+        let m = (6.0 * k) as i32; // room for the edge
+        let a = Rect::new(
+            self.area.left - m,
+            self.area.top - m,
+            self.area.right + m,
+            self.area.bottom + m,
+        );
+        let mut l = Canvas::new(a.width(), a.height())?;
+        l.clear(0);
+        let r = self.area.shift_by(-a.left, -a.top);
+        style::body(&l, r, k, self.look);
+        // The text only needs the center of the zone.
+        let width = self.area.width().min((420.0 * k) as i32);
+        let height = self.area.height().min((240.0 * k) as i32);
+        let mut text = Canvas::new(width, height)?;
+        text.clear(0);
+        let (x, y) = ((width - r.width()) / 2, (height - r.height()) / 2);
+        let r = Rect::new(x, y, x + r.width(), y + r.height());
+        style::content(&text, r, k, self.content(), self.look);
+        Some(Motion::new(
+            self.id,
+            appears,
+            l,
+            text,
+            a,
+            m + (10.0 * k) as i32,
+        ))
+    }
 }
 
 struct Editor {
@@ -105,8 +190,17 @@ struct Editor {
     /// Last display that was used: Ctrl+Z and "Undo" act there.
     last_view: usize,
     apps: Vec<App>,
-    initial_slots: Vec<Option<Slot>>,
     carried: Option<Carried>,
+    /// Off when Windows is set to show no animations.
+    animated: bool,
+    placement: Placement,
+    /// Whether to show the panel with instructions.
+    help: bool,
+    /// The plans of every display.
+    shelves: BTreeMap<String, Shelf>,
+    initial_shelves: BTreeMap<String, Shelf>,
+    /// Zones of the displays that are not plugged in now.
+    unplugged: BTreeMap<String, Layout>,
 }
 
 thread_local! {
@@ -156,14 +250,14 @@ pub fn open(main_window: HWND, monitors: &[Monitor], cfg: &Config, apps: Vec<App
         ) else {
             continue;
         };
-        let area = m.work.shift_by(-m.total.izq, -m.total.top);
+        let area = m.work.shift_by(-m.total.left, -m.total.top);
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 CLASS,
                 w!("JetTab: draw zones"),
                 WS_POPUP,
-                m.total.izq,
+                m.total.left,
                 m.total.top,
                 m.total.width(),
                 m.total.height(),
@@ -179,17 +273,31 @@ pub fn open(main_window: HWND, monitors: &[Monitor], cfg: &Config, apps: Vec<App
             model: Model::new(area, cfg.zones(&m.key), m.scale),
             monitor: m.clone(),
             background,
-            widths: island::measure(&canvas, apps.len(), m.scale),
+            widths: island::measure(&canvas, m.scale * cfg.island.size as f32),
+            panel_on_top: false,
+            round: 0,
+            initial_seats: Vec::new(),
             base,
             base_dirty: true,
             canvas,
             island: Island::default(),
             buttons: Vec::new(),
             pointer: None,
+            shown: None,
+            motions: Vec::new(),
+            panel: None,
+            closed_island: None,
         });
     }
     if views.is_empty() {
         return;
+    }
+    for v in &mut views {
+        let (area, k, n) = (v.model.area, v.monitor.scale, apps.len());
+        v.panel_on_top = [0.0, 1.0].into_iter().any(|t| {
+            let d = island::lay_out(n, area, k, t, v.widths, &cfg.island);
+            panel::in_the_way(area, k, d.bounds)
+        });
     }
     // Focus goes to the display where the mouse is.
     let mut p = POINT::default();
@@ -200,6 +308,10 @@ pub fn open(main_window: HWND, monitors: &[Monitor], cfg: &Config, apps: Vec<App
         .unwrap_or(0);
     let hwnds: Vec<HWND> = views.iter().map(|v| v.hwnd).collect();
     let gap = cfg.gap;
+    let mut shelves = cfg.jetplans.clone();
+    for m in monitors {
+        shelves.entry(m.key.clone()).or_default();
+    }
     EDITOR.with(|e| {
         *e.borrow_mut() = Some(Editor {
             main_window,
@@ -207,11 +319,17 @@ pub fn open(main_window: HWND, monitors: &[Monitor], cfg: &Config, apps: Vec<App
             gap,
             ctrl: false,
             last_view,
-            initial_slots: apps.iter().map(|a| a.slot.clone()).collect(),
             apps,
             carried: None,
+            animated: motion::allowed(),
+            placement: cfg.island,
+            help: cfg.show_help,
+            initial_shelves: shelves.clone(),
+            shelves,
+            unplugged: unplugged(&cfg.monitors, monitors),
         });
     });
+    with_state(|e| (0..e.views.len()).for_each(|i| e.settle(i)));
     unsafe {
         for h in &hwnds {
             let _ = ShowWindow(*h, SW_SHOWNOACTIVATE);
@@ -219,6 +337,13 @@ pub fn open(main_window: HWND, monitors: &[Monitor], cfg: &Config, apps: Vec<App
         let _ = SetForegroundWindow(hwnds[last_view]);
         let _ = SetFocus(hwnds[last_view]);
     }
+}
+
+/// The layouts of the displays that are not in the list.
+fn unplugged(all: &BTreeMap<String, Layout>, monitors: &[Monitor]) -> BTreeMap<String, Layout> {
+    let gone = |key: &String| monitors.iter().all(|m| m.key != *key);
+    let kept = all.iter().filter(|(key, _)| gone(key));
+    kept.map(|(k, l)| (k.clone(), l.clone())).collect()
 }
 
 pub fn close() {
@@ -261,9 +386,9 @@ impl Editor {
     /// Refreshes only one region, without redoing the zones.
     fn refresh(&self, i: usize, r: Rect) {
         let r = RECT {
-            left: r.izq,
+            left: r.left,
             top: r.top,
-            right: r.der,
+            right: r.right,
             bottom: r.bottom,
         };
         let h = self.views[i].hwnd;
@@ -281,7 +406,7 @@ impl Editor {
     fn arrangement(&self, i: usize) -> Arrangement {
         let v = &self.views[i];
         let (k, n) = (v.monitor.scale, self.apps.len());
-        island::lay_out(n, v.model.area, k, v.island.t, v.widths)
+        island::lay_out(n, v.model.area, k, v.island.t, v.widths, &self.placement)
     }
 
     fn in_island(&self, i: usize, x: i32, y: i32) -> bool {
@@ -291,13 +416,30 @@ impl Editor {
     /// App of the island under the mouse.
     fn app_at(&self, i: usize) -> Option<usize> {
         let (x, y) = self.views[i].pointer?;
-        if !self.views[i].island.opened || !self.in_island(i, x, y) {
+        let island = &self.views[i].island;
+        if !island.opened || island.folder || !self.in_island(i, x, y) {
             return None;
         }
         self.arrangement(i)
             .cells
             .iter()
             .position(|c| c.contains(x, y))
+    }
+
+    /// Plan of the folder under the mouse, and whether it is over its delete button.
+    fn plan_at(&self, i: usize) -> Option<(usize, bool)> {
+        let (x, y) = self.views[i].pointer?;
+        let island = &self.views[i].island;
+        // While the folder is still opening, a click would land on something unseen.
+        if !island.folder || island.swap < 0.6 || !self.in_island(i, x, y) {
+            return None;
+        }
+        let d = self.arrangement(i);
+        (0..d.plans.len()).find_map(|p| {
+            let there = self.shelf(i).list.get(p).is_some_and(|p| p.is_some());
+            let delete = there && island::delete_button(d.plans[p], &d).contains(x, y);
+            (delete || d.plans[p].contains(x, y)).then_some((p, delete))
+        })
     }
 
     /// Opens or closes each island depending on where the mouse is.
@@ -307,9 +449,18 @@ impl Editor {
             let inside = self.views[i]
                 .pointer
                 .is_some_and(|(x, y)| self.in_island(i, x, y));
+            // Touching the folder opens it, and it stays open until the mouse leaves.
+            let on_folder = inside
+                && self.views[i].island.t > 0.5
+                && self.views[i]
+                    .pointer
+                    .is_some_and(|(x, y)| self.arrangement(i).folder.contains(x, y));
             // It folds while carrying an app, to uncover the zones at the top.
             let v = &mut self.views[i];
-            if v.island.open(inside && !carrying) && !v.hwnd.is_invalid() {
+            let folder = inside && !carrying && (v.island.folder || on_folder);
+            let turned = v.island.folder != folder;
+            v.island.folder = folder;
+            if (v.island.open(inside && !carrying) || turned) && !v.hwnd.is_invalid() {
                 unsafe { SetTimer(v.hwnd, TIMER_ISLAND, 15, None) };
             }
         }
@@ -322,19 +473,68 @@ impl Editor {
         };
         let before = self.arrangement(i).bounds;
         let continues = self.views[i].island.tick();
+        // The folder may have arrived under a mouse that is not moving.
+        self.update_islands();
+        let continues = continues || self.views[i].island.folder && self.views[i].island.swap < 1.0;
         let now = self.arrangement(i).bounds;
         let m = (4.0 * self.views[i].monitor.scale) as i32;
         // It grows from the center: the larger box always contains the smaller one.
         self.refresh(
             i,
             Rect::new(
-                before.izq.min(now.izq) - m,
+                before.left.min(now.left) - m,
                 before.top.min(now.top) - m,
-                before.der.max(now.der) + m,
+                before.right.max(now.right) + m,
                 before.bottom.max(now.bottom) + m,
             ),
         );
         continues
+    }
+
+    /// Starts the animation of the panes that were added or removed since the last drawing.
+    fn notice_changes(&mut self, i: usize, now: Vec<Shown>) {
+        let (busy, animated) = (self.drawing(), self.animated);
+        let v = &mut self.views[i];
+        if busy {
+            // The pane may be moving already: show the real one right away.
+            v.motions.retain(|m| !m.appears);
+        }
+        if let Some(before) = v.shown.take().filter(|_| animated && !busy) {
+            let k = v.monitor.scale;
+            let new = now.iter().filter(|n| before.iter().all(|b| b.id != n.id));
+            let gone = before.iter().filter(|b| now.iter().all(|n| n.id != b.id));
+            let started: Vec<Motion> = new
+                .filter_map(|n| n.motion(true, k))
+                .chain(gone.filter_map(|g| g.motion(false, k)))
+                .collect();
+            if !started.is_empty() {
+                v.motions.retain(|m| started.iter().all(|s| s.id != m.id));
+                v.motions.extend(started);
+                if !v.hwnd.is_invalid() {
+                    let every = motion::frame(&v.motions);
+                    unsafe { SetTimer(v.hwnd, TIMER_MOTION, every, None) };
+                }
+            }
+        }
+        v.shown = Some(now);
+    }
+
+    /// One frame of the panes that are appearing or going away. Returns whether to go on.
+    fn advance_motions(&mut self, h: HWND) -> bool {
+        let Some(i) = self.index_of(h) else {
+            return false;
+        };
+        let areas: Vec<Rect> = self.views[i].motions.iter().map(Motion::reach).collect();
+        for r in areas {
+            self.refresh(i, r);
+        }
+        let before = self.views[i].motions.len();
+        self.views[i].motions.retain(|m| !m.finished());
+        let left = self.views[i].motions.len();
+        if left < before {
+            self.mark_dirty(i); // from here on they are part of the still picture
+        }
+        left > 0
     }
 
     /// Pane of a zone, if it still exists.
@@ -370,7 +570,7 @@ impl Editor {
             .iter()
             .position(|v| v.monitor.total.contains(l.pos.0, l.pos.1))?;
         let t = self.views[i].monitor.total;
-        let (x, y) = (l.pos.0 - t.izq, l.pos.1 - t.top);
+        let (x, y) = (l.pos.0 - t.left, l.pos.1 - t.top);
         if self.in_island(i, x, y) {
             return None; // dropping it on the island means changing your mind
         }
@@ -454,8 +654,177 @@ impl Editor {
         self.apps.iter().map(alive).collect()
     }
 
+    /// Apps placed on a display, with their zone.
+    fn seats(&self, i: usize) -> Vec<(usize, u32)> {
+        let key = &self.views[i].monitor.key;
+        let slots = self.slots().into_iter().enumerate();
+        slots
+            .filter_map(|(a, s)| s.filter(|s| s.key == *key).map(|s| (a, s.id)))
+            .collect()
+    }
+
+    /// Whether the zones or the apps of a display changed since its plan was opened.
+    fn edited(&self, i: usize) -> bool {
+        let v = &self.views[i];
+        v.model.changed() || self.seats(i) != v.initial_seats
+    }
+
     fn changed(&self) -> bool {
-        self.views.iter().any(|v| v.model.changed()) || self.slots() != self.initial_slots
+        (0..self.views.len()).any(|i| self.edited(i)) || self.shelves != self.initial_shelves
+    }
+
+    // ------------------------------------------------------------------ the plans
+
+    /// The plans of a display.
+    fn shelf(&self, i: usize) -> &Shelf {
+        &self.shelves[&self.views[i].monitor.key]
+    }
+
+    /// The plans as the folder shows them: the one in use, with what is on screen now.
+    fn shown_shelf(&self, i: usize) -> Shelf {
+        let mut shelf = self.shelf(i).clone();
+        if let Some(plan) = shelf.active.and_then(|a| shelf.list[a].as_mut()) {
+            plan.zones = self.views[i].model.zones();
+        }
+        shelf
+    }
+
+    fn shelf_mut(&mut self, i: usize) -> &mut Shelf {
+        let key = self.views[i].monitor.key.clone();
+        self.shelves.entry(key).or_default()
+    }
+
+    fn open_windows(&self) -> Vec<Open> {
+        let window = |a: &App| Open {
+            program: a.program.clone(),
+            title: winctl::title(a.window),
+        };
+        self.apps.iter().map(window).collect()
+    }
+
+    /// Zones of every display as they are now.
+    fn monitors(&self) -> BTreeMap<String, Layout> {
+        let mut all = self.unplugged.clone();
+        for v in &self.views {
+            let zones = v.model.zones();
+            if !zones.is_empty() {
+                let display = v.monitor.name.clone();
+                all.insert(v.monitor.key.clone(), Layout { display, zones });
+            }
+        }
+        all
+    }
+
+    /// What a display shows now, as a plan. The closed programs keep the seat they had.
+    fn captured(&self, i: usize) -> Plan {
+        let before = self.shelf(i).current();
+        let open = self.open_windows();
+        let seat = |(a, zone): (usize, u32)| Seat {
+            zone,
+            program: open[a].program.clone(),
+            title: open[a].title.clone(),
+        };
+        let mut plan = Plan {
+            zones: self.views[i].model.zones(),
+            apps: before.map_or(Vec::new(), |b| b.apps.clone()),
+        };
+        plan.reseat(&open, self.seats(i).into_iter().map(seat).collect());
+        plan
+    }
+
+    /// Puts the changes in the plan in use, so they are not lost when going to another.
+    fn keep_changes(&mut self, i: usize) {
+        // The first plan comes from before there were plans, so it still has no apps.
+        let bare = self.shelf(i).current().is_some_and(|p| p.apps.is_empty());
+        let new = bare && !self.seats(i).is_empty();
+        if self.edited(i) || new {
+            let now = self.captured(i);
+            let shelf = self.shelf_mut(i);
+            if let Some(a) = shelf.active {
+                shelf.list[a] = Some(now);
+            }
+        }
+    }
+
+    /// A click on box `p` of the folder of display `i`.
+    fn click_plan(&mut self, i: usize, p: usize, delete: bool) {
+        if delete {
+            let shelf = self.shelf_mut(i);
+            shelf.list[p] = None;
+            if shelf.active == Some(p) {
+                shelf.active = None;
+            }
+        } else if self.shelf(i).list[p].is_none() {
+            // The one in use stays as it was saved: these changes go to the new one. But if
+            // it never had apps, it keeps the ones that are in its zones now.
+            let now = self.captured(i);
+            let open = self.open_windows();
+            let shelf = self.shelf_mut(i);
+            let before = shelf.active.and_then(|a| shelf.list[a].as_mut());
+            if let Some(before) = before.filter(|p| p.apps.is_empty()) {
+                before.reseat(&open, now.apps.clone());
+            }
+            shelf.list[p] = Some(now);
+            shelf.active = Some(p);
+            self.settle(i);
+        } else if self.shelf(i).active != Some(p) {
+            self.keep_changes(i);
+            self.show_plan(i, p);
+        }
+    }
+
+    fn show_plan(&mut self, i: usize, p: usize) {
+        let Some(plan) = self.shelf(i).list[p].clone() else {
+            return;
+        };
+        self.shelf_mut(i).active = Some(p);
+        let seats = plan.seats(&self.open_windows());
+        let key = self.views[i].monitor.key.clone();
+        for (a, seat) in seats.into_iter().enumerate() {
+            let here = self.apps[a].slot.as_ref().is_some_and(|s| s.key == key);
+            if let Some(id) = seat {
+                let key = key.clone();
+                self.apps[a].slot = Some(Slot { key, id });
+                // Coming from another display does not change the plan it had there.
+                for v in &mut self.views {
+                    v.initial_seats.retain(|s| s.0 != a);
+                }
+            } else if here {
+                self.apps[a].slot = None;
+            }
+        }
+        let v = &mut self.views[i];
+        v.round += 1;
+        v.model.load(&plan.zones);
+        self.settle(i);
+    }
+
+    /// From here on, what a display shows counts as unchanged.
+    fn settle(&mut self, i: usize) {
+        let seats = self.seats(i);
+        let v = &mut self.views[i];
+        v.model.settle();
+        v.initial_seats = seats;
+    }
+
+    /// Everything to save when pressing Enter.
+    fn finished(&mut self) -> Saved {
+        for i in 0..self.views.len() {
+            let drawn = !self.views[i].model.panes.is_empty();
+            if self.shelf(i).is_empty() && drawn {
+                let now = self.captured(i);
+                let shelf = self.shelf_mut(i);
+                shelf.list[0] = Some(now);
+                shelf.active = Some(0);
+            }
+            self.keep_changes(i);
+        }
+        let windows = self.apps.iter().map(|a| a.window);
+        Saved {
+            monitors: self.monitors(),
+            jetplans: self.shelves.clone(),
+            apps: windows.zip(self.slots()).collect(),
+        }
     }
 
     fn press(&mut self, h: HWND, x: i32, y: i32, ctrl: bool) -> Order {
@@ -475,9 +844,13 @@ impl Editor {
             }
             if self.in_island(i, x, y) {
                 self.views[i].pointer = Some((x, y));
+                if let Some((plan, delete)) = self.plan_at(i) {
+                    self.click_plan(i, plan, delete);
+                    return Order::Nothing;
+                }
                 if let Some(app) = self.app_at(i) {
                     let t = self.views[i].monitor.total;
-                    let p = (x + t.izq, y + t.top);
+                    let p = (x + t.left, y + t.top);
                     self.carried = Some(Carried {
                         app,
                         origin: p,
@@ -494,7 +867,7 @@ impl Editor {
             }
         }
         self.views[i].model.press(x, y, ctrl, key_down(VK_MENU));
-        Order::Repaint
+        Order::Nothing
     }
 
     fn button(&mut self, b: Button) -> Order {
@@ -504,7 +877,7 @@ impl Editor {
             Button::Undo => self.views[self.last_view].model.undo(),
             Button::ClearAll => self.views[self.last_view].model.clear_all(),
         }
-        Order::Repaint
+        Order::Nothing
     }
 
     fn move_to(&mut self, h: HWND, x: i32, y: i32, ctrl: bool, button: bool) {
@@ -514,29 +887,20 @@ impl Editor {
         if self.carried.is_some() {
             let t = self.views[i].monitor.total;
             if button {
-                self.move_carried((x + t.izq, y + t.top));
+                self.move_carried((x + t.left, y + t.top));
             } else {
                 self.drop_carried(); // the button was released where we could not see it
             }
             return;
         }
-        let before: Vec<_> = (0..self.views.len())
-            .map(|j| (self.appearance(j), self.app_at(j)))
-            .collect();
-        self.ctrl = ctrl;
-        for (j, v) in self.views.iter_mut().enumerate() {
-            v.pointer = (j == i).then_some((x, y));
-        }
-        let free = key_down(VK_MENU);
-        self.views[i].model.move_to(x, y, ctrl, button, free);
-        self.update_islands();
-        for (j, (before, app)) in before.iter().enumerate() {
-            if self.appearance(j) != *before {
-                self.mark_dirty(j);
-            } else if self.app_at(j) != *app {
-                self.refresh(j, self.arrangement(j).bounds);
+        self.update(|e| {
+            e.ctrl = ctrl;
+            for (j, v) in e.views.iter_mut().enumerate() {
+                v.pointer = (j == i).then_some((x, y));
             }
-        }
+            let free = key_down(VK_MENU);
+            e.views[i].model.move_to(x, y, ctrl, button, free);
+        });
     }
 
     /// Everything that changes how a display looks when the mouse moves. If it stays the
@@ -544,19 +908,9 @@ impl Editor {
     fn appearance(&self, i: usize) -> Appearance {
         let v = &self.views[i];
         let m = &v.model;
-        let shows_panel = self.shows_panel();
-        let pointer = v
-            .pointer
-            .filter(|&(x, y)| shows_panel && self.carried.is_none() && !self.in_island(i, x, y));
+        let pointer = self.free_pointer(i);
         Appearance {
-            shows_panel,
             hovered: pointer.and_then(|(x, y)| m.hit_test(x, y)).map(|(c, _)| c),
-            button: pointer.and_then(|(x, y)| {
-                v.buttons
-                    .iter()
-                    .find(|(r, _)| r.contains(x, y))
-                    .map(|b| b.1)
-            }),
             panes: m.panes.clone(),
             guides: m.guides.clone(),
             sel: m.sel,
@@ -572,7 +926,61 @@ impl Editor {
                 .carried_target()
                 .filter(|d| d.0 == i)
                 .and_then(|d| Some((self.carried.as_ref()?.app, d.1))),
+            left: match m.action {
+                Action::Moving { pane, original, .. } => Some((pane, original)),
+                _ => None,
+            },
+            slots: self.apps.iter().map(|a| a.slot.clone()).collect(),
         }
+    }
+
+    fn floating(&self, i: usize) -> Floating {
+        let buttons = &self.views[i].buttons;
+        let button = self.free_pointer(i).and_then(|(x, y)| {
+            let b = buttons.iter().find(|(r, _)| r.contains(x, y));
+            b.map(|b| b.1)
+        });
+        Floating {
+            shows_panel: self.shows_panel(),
+            button,
+            app: self.app_at(i),
+            plan: self.plan_at(i),
+            folder: self.views[i].island.folder,
+            plans: (
+                self.shelf(i).active,
+                self.shelf(i).list.iter().map(|p| p.is_some()).collect(),
+            ),
+        }
+    }
+
+    /// The mouse, when it is free to act on the zones of this display.
+    fn free_pointer(&self, i: usize) -> Option<(i32, i32)> {
+        let free = self.shows_panel() && self.carried.is_none();
+        self.views[i]
+            .pointer
+            .filter(|&(x, y)| free && !self.in_island(i, x, y))
+    }
+
+    /// Makes a change and draws again only what now looks different.
+    fn update<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
+        let all = 0..self.views.len();
+        let look = |e: &Self, i| (e.appearance(i), e.floating(i));
+        let before: Vec<_> = all.clone().map(|i| look(self, i)).collect();
+        let result = change(self);
+        self.update_islands();
+        for (i, (zones, floating)) in all.zip(before) {
+            if self.appearance(i) != zones {
+                self.mark_dirty(i);
+            } else if self.floating(i) != floating {
+                self.refresh(i, self.views[i].panel_area());
+                let (b, m) = (self.arrangement(i).bounds, self.views[i].border());
+                self.refresh(
+                    i,
+                    Rect::new(b.left - m, b.top - m, b.right + m, b.bottom + m),
+                );
+            }
+        }
+        result
     }
 
     fn on_key(&mut self, vk: VIRTUAL_KEY) -> Order {
@@ -587,6 +995,9 @@ impl Editor {
             VK_RETURN => return Order::Save,
             VK_ESCAPE => {
                 let mut had = self.carried.take().is_some();
+                if had {
+                    self.repaint(); // the icon that followed the mouse is gone
+                }
                 for v in &mut self.views {
                     had |= v.model.cancel();
                 }
@@ -596,11 +1007,16 @@ impl Editor {
             }
             VK_DELETE | VK_BACK => self.views[i].model.delete(),
             VK_Z if self.ctrl || key_down(VK_CONTROL) => self.views[self.last_view].model.undo(),
+            VK_X if self.ctrl || key_down(VK_CONTROL) => {
+                // Clears the display you are looking at, which is the one with the mouse.
+                let here = self.views.iter().position(|v| v.pointer.is_some());
+                self.last_view = here.unwrap_or(self.last_view); // Ctrl+Z brings it back
+                self.views[self.last_view].model.clear_all();
+            }
             VIRTUAL_KEY(n @ 0x31..=0x39) => self.views[i].model.renumber(usize::from(n - 0x30)),
             VIRTUAL_KEY(n @ 0x61..=0x69) => self.views[i].model.renumber(usize::from(n - 0x60)),
             _ => return Order::Nothing,
         }
-        self.repaint();
         Order::Nothing
     }
 
@@ -611,7 +1027,6 @@ impl Editor {
                 v.model.release();
             }
         }
-        self.repaint();
     }
 
     fn cursor(&self, h: HWND) -> PCWSTR {
@@ -629,8 +1044,13 @@ impl Editor {
             .filter(|&(x, y)| self.index_of(h).is_some_and(|i| self.in_island(i, x, y)))
         {
             let found = self.arrangement(self.index_of(h).unwrap_or(0));
-            let over_app = v.island.opened && found.cells.iter().any(|c| c.contains(x, y));
-            return if over_app { IDC_HAND } else { IDC_ARROW };
+            let on_app = !v.island.folder && found.cells.iter().any(|c| c.contains(x, y));
+            let on_plan = v.island.folder && found.plans.iter().any(|c| c.contains(x, y));
+            return if v.island.opened && (on_app || on_plan) {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
         }
         let edges = match (&v.model.action, v.pointer) {
             (Action::Resizing { edges, .. }, _) => *edges,
@@ -646,8 +1066,8 @@ impl Editor {
             }
             _ => return IDC_ARROW,
         };
-        match (edges.izq || edges.der, edges.top || edges.bottom) {
-            (true, true) if edges.izq == edges.top => IDC_SIZENWSE,
+        match (edges.left || edges.right, edges.top || edges.bottom) {
+            (true, true) if edges.left == edges.top => IDC_SIZENWSE,
             (true, true) => IDC_SIZENESW,
             (true, false) => IDC_SIZEWE,
             (false, true) => IDC_SIZENS,
@@ -661,30 +1081,69 @@ impl Editor {
             self.compose(i);
             self.views[i].base_dirty = false;
         }
-        let v = &self.views[i];
+        let shows_panel = self.shows_panel();
+        let v = &mut self.views[i];
         let k = v.monitor.scale;
         v.base.copy_region(v.canvas.hdc, r);
+        for m in &v.motions {
+            if m.reach().intersection(&r).area() > 0 {
+                m.paint(&v.canvas);
+            }
+        }
+        // The panel hides while drawing or moving, so it never covers anything.
+        if !shows_panel || !self.help {
+            v.buttons.clear();
+        } else if v.panel_area().intersection(&r).area() > 0 {
+            v.paint_panel();
+        }
         if self.shows_panel() {
             let d = self.arrangement(i);
             if d.bounds.intersection(&r).area() > 0 {
                 let number = |a: &App| Some(self.pane_of(a.slot.as_ref()?)?.1 + 1);
                 let numbers: Vec<Option<usize>> = self.apps.iter().map(number).collect();
+                let (shelf, area) = (self.shown_shelf(i), self.views[i].model.area);
                 let detail = island::Detail {
                     apps: &self.apps,
                     numbers: &numbers,
                     hovered: self.app_at(i),
                     carried: self.carried.as_ref().filter(|l| l.moved).map(|l| l.app),
                     has_zones: self.views.iter().any(|v| !v.model.panes.is_empty()),
+                    folder: island::Folder {
+                        plans: &shelf.list,
+                        active: shelf.active,
+                        shape: (area.width(), area.height()),
+                        swap: self.views[i].island.swap,
+                        hovered: self.plan_at(i),
+                    },
                 };
-                island::paint(&v.canvas, &d, k, v.island.t, &detail);
+                let (carried, m) = (detail.carried, self.views[i].border());
+                let v = &mut self.views[i];
+                if v.island.t != 0.0 {
+                    island::paint(&v.canvas, &d, v.island.t, &detail);
+                } else {
+                    let b = d.bounds;
+                    let b = Rect::new(b.left - m, b.top - m, b.right + m, b.bottom + m);
+                    if v.closed_island.as_ref().is_none_or(|c| c.0 != carried) {
+                        if let Some(mut l) = Canvas::new(b.width(), b.height()) {
+                            l.clear(0);
+                            island::paint(&l, &d.shifted(-b.left, -b.top), 0.0, &detail);
+                            v.closed_island = Some((carried, l));
+                        }
+                    }
+                    if let Some((_, l)) = &v.closed_island {
+                        let own = Rect::new(0, 0, l.width, l.height);
+                        v.canvas.blend(l, own, (b.left, b.top), 255);
+                    }
+                }
             }
         }
+        let v = &self.views[i];
         if let Some(l) = self.carried.as_ref().filter(|l| l.moved) {
             let f = v.ghost(l.pos);
             if f.intersection(&r).area() > 0 {
                 let margin = |m: f32| {
                     let m = (m * k) as i32;
-                    Rect::new(f.izq + m, f.top + m, f.der - m, f.bottom - m)
+                    Rect::new(f.left + m, f.top + m, f.right - m, f.bottom - m)
                 };
                 v.canvas.fill(margin(2.0), 18.0 * k, style::GLASS);
                 v.canvas
@@ -696,9 +1155,9 @@ impl Editor {
         }
     }
 
-    /// Paints everything except the island.
+    /// Paints the wallpaper and the zones, without anything that floats on top.
     fn compose(&mut self, i: usize) {
-        let (sep, ctrl, busy) = (self.gap, self.ctrl, self.drawing());
+        let sep = self.gap;
         let Appearance {
             hovered, arriving, ..
         } = self.appearance(i);
@@ -714,42 +1173,33 @@ impl Editor {
             let (icon, name) = placed.get(c)?.as_ref()?;
             Some((icon.as_deref(), name.as_str()))
         };
-        let v = &mut self.views[i];
-        let k = v.monitor.scale;
+        let k = self.views[i].monitor.scale;
         let sep = (sep as f32 * k).round() as i32;
+        let size_text = |r: Rect| format!("{} × {}", r.width(), r.height());
+        let round = self.views[i].round * 100_000;
+        let model = &self.views[i].model;
+        let now = (model.panes.iter().zip(&placed).enumerate())
+            .map(|(c, (pane, app))| Shown {
+                id: round + pane.id,
+                area: with_gap(pane.r, model.area, sep),
+                title: (c + 1).to_string(),
+                detail: size_text(pane.r),
+                app: app.clone(),
+                look: if model.sel == Some(c) {
+                    Look::Selected
+                } else {
+                    Look::Normal
+                },
+            })
+            .collect();
+        self.notice_changes(i, now);
+        let v = &mut self.views[i];
         let m = &v.model;
         let l = &v.base;
         v.background.copy_to(l.hdc, 0, 0);
 
-        // Outside the work area (the taskbar) you cannot draw.
-        let whole = Rect::new(0, 0, l.width, l.height);
-        for r in [
-            Rect {
-                bottom: m.area.top,
-                ..whole
-            },
-            Rect {
-                top: m.area.bottom,
-                ..whole
-            },
-            Rect {
-                der: m.area.izq,
-                ..whole
-            },
-            Rect {
-                izq: m.area.der,
-                ..whole
-            },
-        ] {
-            if r.area() > 0 {
-                l.fill(r, 0.0, 0xD80C_0C0C);
-                if r.width() > r.height() && r.height() as f32 > 20.0 * k {
-                    l.text("Taskbar", r, 14.0 * k, Weight::Normal, style::GRAY);
-                }
-            }
-        }
+        style::outside(l, m.area, k);
 
-        let size_text = |r: Rect| format!("{} × {}", r.width(), r.height());
         let (moved, original, swap_with) = match m.action {
             Action::Moving {
                 pane,
@@ -776,7 +1226,15 @@ impl Editor {
             style::zone(l, r, k, c, Look::Hole);
         }
         // Big ones first, so small overlapping ones stay visible.
-        let mut order: Vec<usize> = (0..m.panes.len()).filter(|&c| Some(c) != moved).collect();
+        let mut order: Vec<usize> = (0..m.panes.len())
+            .filter(|&c| Some(c) != moved)
+            // The ones still appearing are painted on top, frame by frame.
+            .filter(|&c| {
+                !v.motions
+                    .iter()
+                    .any(|o| o.appears && o.id == round + m.panes[c].id)
+            })
+            .collect();
         order.sort_by_key(|&c| std::cmp::Reverse(m.panes[c].r.area()));
         for c in order {
             let r = m.panes[c].r;
@@ -842,41 +1300,70 @@ impl Editor {
             let a = m.area;
             let (p, q) = match *g {
                 Guide::Vertical(x) => ((x, a.top), (x, a.bottom)),
-                Guide::Horizontal(y) => ((a.izq, y), (a.der, y)),
+                Guide::Horizontal(y) => ((a.left, y), (a.right, y)),
             };
             // White with a black edge: visible on any wallpaper.
             l.line(p, q, 0xA010_1010, 3.0 * k);
             l.line(p, q, style::WHITE, k);
         }
-
-        // The panel hides while drawing or moving, so it never covers anything.
-        v.buttons.clear();
-        if !ctrl && !busy {
-            v.buttons = panel(l, m.area, k, m.panes.is_empty(), v.pointer);
-        }
     }
 }
 
 impl View {
+    fn paint_panel(&mut self) {
+        let strip = self.panel_area();
+        let pointer = self.pointer;
+        let over = |all: &[(Rect, Button)]| {
+            let (x, y) = pointer?;
+            all.iter().find(|(r, _)| r.contains(x, y)).map(|b| b.1)
+        };
+        let empty = self.model.panes.is_empty();
+        // Where the buttons are only depends on the text of the panel.
+        let known = self.panel.as_ref().filter(|p| p.0 .0 == empty);
+        let look = (empty, known.and_then(|p| over(&p.2)));
+        if self.panel.as_ref().is_none_or(|p| p.0 != look) {
+            let Some(mut l) = Canvas::new(strip.width(), strip.height()) else {
+                return;
+            };
+            l.clear(0);
+            let own = Rect::new(0, 0, strip.width(), strip.height());
+            let pointer = pointer.map(|(x, y)| (x - strip.left, y - strip.top));
+            let mut buttons = help(&l, own, self.monitor.scale, look.0, pointer);
+            for (r, _) in &mut buttons {
+                *r = r.shift_by(strip.left, strip.top);
+            }
+            // The first time the buttons were still unknown: note which one was drawn lit.
+            self.panel = Some(((look.0, over(&buttons)), l, buttons));
+        }
+        if let Some((_, l, buttons)) = &self.panel {
+            let own = Rect::new(0, 0, l.width, l.height);
+            self.canvas.blend(l, own, (strip.left, strip.top), 255);
+            self.buttons.clone_from(buttons);
+        }
+    }
+
+    /// Room for the outline of the island, which goes slightly past its box.
+    fn border(&self) -> i32 {
+        (2.0 * self.monitor.scale).ceil() as i32
+    }
+
+    /// Strip where the panel goes.
+    fn panel_area(&self) -> Rect {
+        panel::strip(self.model.area, self.monitor.scale, self.panel_on_top)
+    }
+
     /// Space taken, on this display, by the icon that follows the mouse.
     fn ghost(&self, pos: (i32, i32)) -> Rect {
         let t = self.monitor.total;
-        let (x, y) = (pos.0 - t.izq, pos.1 - t.top);
+        let (x, y) = (pos.0 - t.left, pos.1 - t.top);
         let m = (36.0 * self.monitor.scale) as i32;
         Rect::new(x - m, y - m, x + m, y + m)
     }
 }
 
 /// Instructions and buttons. Returns where each button ended up.
-fn panel(
-    l: &Canvas,
-    area: Rect,
-    k: f32,
-    empty: bool,
-    pointer: Option<(i32, i32)>,
-) -> Vec<(Rect, Button)> {
-    let px = |v: f32| (v * k).round() as i32;
-    let (line1, line2) = if empty {
+fn help(l: &Canvas, area: Rect, k: f32, empty: bool, pointer: Option<(i32, i32)>) -> Buttons {
+    let lines = if empty {
         (
             "Hold Ctrl and drag the mouse to draw a zone",
             "Release Ctrl, then click the zone to move or resize it",
@@ -890,59 +1377,10 @@ fn panel(
     let buttons = [
         ("Save (Enter)", Button::Save),
         ("Undo", Button::Undo),
-        ("Clear all", Button::ClearAll),
+        ("Clear all (Ctrl+X)", Button::ClearAll),
         ("Cancel (Esc)", Button::Cancel),
     ];
-    let widths: Vec<i32> = buttons
-        .iter()
-        .map(|(t, _)| l.measure(t, 14.0 * k, Weight::Strong) + px(32.0))
-        .collect();
-    let row = widths.iter().sum::<i32>() + px(10.0) * (widths.len() as i32 - 1);
-    let width = l
-        .measure(line1, 17.0 * k, Weight::Strong)
-        .max(l.measure(line2, 14.0 * k, Weight::Normal))
-        .max(row)
-        + px(48.0);
-    let width = width.min(area.width() - px(16.0));
-    let height = px(136.0);
-    let x = area.center().0 - width / 2;
-    let y = area.bottom - height - px(28.0);
-    let pane = Rect::new(x, y, x + width, y + height);
-    l.fill(pane, 22.0 * k, style::GLASS);
-    l.border(pane, 22.0 * k, style::EDGE, k, false);
-    let text_row = |a: f32, b: f32| Rect::new(x, y + px(a), x + width, y + px(b));
-    l.text(
-        line1,
-        text_row(14.0, 40.0),
-        16.0 * k,
-        Weight::Strong,
-        style::WHITE,
-    );
-    l.text(
-        line2,
-        text_row(40.0, 64.0),
-        13.0 * k,
-        Weight::Normal,
-        style::GRAY,
-    );
-
-    let mut bx = area.center().0 - row / 2;
-    let mut slots = Vec::new();
-    for ((t, b), w) in buttons.into_iter().zip(widths) {
-        let r = Rect::new(bx, y + px(78.0), bx + w, y + px(118.0));
-        let hovered = pointer.is_some_and(|(x, y)| r.contains(x, y));
-        let (background, weight) = match (b, hovered) {
-            (Button::Save, false) => (0xE6FF_FFFF, style::BLACK),
-            (Button::Save, true) => (style::WHITE, style::BLACK),
-            (_, false) => (0x26FF_FFFF, style::WHITE),
-            (_, true) => (0x52FF_FFFF, style::WHITE),
-        };
-        l.fill(r, 12.0 * k, background);
-        l.text(t, r, 14.0 * k, Weight::Strong, weight);
-        slots.push((r, b));
-        bx += w + px(10.0);
-    }
-    slots
+    panel::paint(l, area, k, lines, &buttons, pointer)
 }
 
 fn point(l: LPARAM) -> (i32, i32) {
@@ -951,19 +1389,7 @@ fn point(l: LPARAM) -> (i32, i32) {
 }
 
 fn save() {
-    let data = with_state(|e| {
-        let layouts = e
-            .views
-            .iter()
-            .map(|v| MonitorResult {
-                key: v.monitor.key.clone(),
-                name: v.monitor.name.clone(),
-                zones: v.model.zones(),
-            })
-            .collect();
-        let apps = e.apps.iter().map(|a| a.window).zip(e.slots()).collect();
-        (e.main_window, Saved { layouts, apps })
-    });
+    let data = with_state(|e| (e.main_window, e.finished()));
     if let Some((main_window, r)) = data {
         RESULT.with(|x| *x.borrow_mut() = r);
         close();
@@ -1010,7 +1436,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_LBUTTONDOWN => {
             SetCapture(h);
             let _ = SetFocus(h);
-            with_state(|e| e.press(h, x, y, ctrl))
+            with_state(|e| e.update(|e| e.press(h, x, y, ctrl)))
         }
         WM_MOUSEMOVE => {
             with_state(|e| e.move_to(h, x, y, ctrl, button));
@@ -1025,9 +1451,8 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     return e.drop_carried();
                 }
                 if let Some(i) = e.index_of(h) {
-                    e.views[i].model.release();
+                    e.update(|e| e.views[i].model.release());
                 }
-                e.repaint();
             });
             let _ = ReleaseCapture();
             Some(Order::Nothing)
@@ -1038,15 +1463,21 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             Some(Order::Nothing)
         }
+        WM_TIMER if w.0 == TIMER_MOTION => {
+            if with_state(|e| e.advance_motions(h)) != Some(true) {
+                let _ = KillTimer(h, TIMER_MOTION);
+            }
+            Some(Order::Nothing)
+        }
         WM_SETCURSOR => {
             if let Some(c) = with_state(|e| e.cursor(h)) {
                 SetCursor(LoadCursorW(None, c).unwrap_or_default());
             }
             return LRESULT(1);
         }
-        WM_KEYDOWN => with_state(|e| e.on_key(VIRTUAL_KEY(w.0 as u16))),
+        WM_KEYDOWN => with_state(|e| e.update(|e| e.on_key(VIRTUAL_KEY(w.0 as u16)))),
         WM_KEYUP if w.0 == usize::from(VK_CONTROL.0) => {
-            with_state(Editor::release_ctrl);
+            with_state(|e| e.update(Editor::release_ctrl));
             Some(Order::Nothing)
         }
         // Alt turns off snapping: do not try to open a menu that does not exist.
@@ -1057,9 +1488,6 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     };
     match order.unwrap_or(Order::Nothing) {
         Order::Nothing => {}
-        Order::Repaint => {
-            with_state(Editor::repaint);
-        }
         Order::Save => save(),
         Order::Exit => {
             let _ = ReleaseCapture();
@@ -1072,6 +1500,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::zones::Zone;
 
     const AREA: Rect = Rect::new(0, 0, 1000, 800);
 
@@ -1102,11 +1531,19 @@ mod tests {
             model: Model::new(AREA, &zones, 1.0),
             buttons: vec![(Rect::new(100, 700, 200, 740), Button::Save)],
             pointer: None,
+            shown: None,
+            motions: Vec::new(),
+            panel: None,
+            closed_island: None,
+            panel_on_top: false,
+            round: 0,
+            initial_seats: Vec::new(),
         };
         let apps = ["one", "two", "three"].map(|n| App {
             window: HWND::default(),
             name: n.into(),
             icon: None,
+            program: format!("{n}.exe"),
             slot: None,
         });
         Editor {
@@ -1116,8 +1553,13 @@ mod tests {
             ctrl: false,
             last_view: 0,
             apps: apps.into(),
-            initial_slots: vec![None; 3],
             carried: None,
+            animated: true,
+            placement: Placement::default(),
+            help: true,
+            shelves: BTreeMap::from([("M".into(), Shelf::default())]),
+            initial_shelves: BTreeMap::from([("M".into(), Shelf::default())]),
+            unplugged: BTreeMap::new(),
         }
     }
 
@@ -1225,5 +1667,201 @@ mod tests {
         m.move_to(1000, 800, true, true, false);
         m.release();
         assert_eq!((m.panes.len(), ids(&e)), (2, vec![None, None, None]));
+    }
+
+    #[test]
+    fn ctrl_x_clears_the_display_with_the_mouse() {
+        let mut e = editor();
+        let mut second = editor().views.remove(0);
+        second.monitor.key = "N".into();
+        e.views.push(second);
+        e.views[1].pointer = Some((10, 10));
+        e.ctrl = true;
+        e.on_key(VK_X);
+        let count = |e: &Editor| [0, 1].map(|i| e.views[i].model.panes.len());
+        assert_eq!(count(&e), [2, 0]);
+        e.on_key(VK_Z);
+        assert_eq!(count(&e), [2, 2], "Ctrl+Z brings them back");
+        e.ctrl = false;
+        e.on_key(VK_X);
+        assert_eq!(count(&e), [2, 2], "X on its own does nothing");
+    }
+
+    #[test]
+    fn only_new_or_gone_panes_move() {
+        let mut e = editor();
+        let moving = |e: &Editor| -> Vec<(u32, bool)> {
+            let m = &e.views[0].motions;
+            m.iter().map(|m| (m.id, m.appears)).collect()
+        };
+        e.compose(0);
+        assert!(
+            moving(&e).is_empty(),
+            "opening the editor is not adding zones"
+        );
+        e.views[0].model.sel = Some(0);
+        e.views[0].model.renumber(2);
+        e.compose(0);
+        assert!(
+            moving(&e).is_empty(),
+            "changing the number does not move anything"
+        );
+        e.views[0].model.delete();
+        e.compose(0);
+        assert_eq!(moving(&e), [(1, false)]);
+        e.views[0].model.undo();
+        e.compose(0);
+        assert_eq!(moving(&e), [(1, true)], "coming back replaces going away");
+        // Grabbing a pane shows the real one at once.
+        e.views[0].model.press(200, 300, false, false);
+        e.compose(0);
+        assert!(moving(&e).is_empty());
+        e.views[0].model.release();
+        e.animated = false;
+        e.views[0].model.clear_all();
+        e.compose(0);
+        assert!(moving(&e).is_empty(), "Windows says no animations");
+    }
+
+    /// Zone of each app and number of zones on screen.
+    fn state(e: &Editor) -> (Vec<Option<u32>>, usize) {
+        (ids(e), e.views[0].model.panes.len())
+    }
+
+    #[test]
+    fn each_plan_keeps_its_own_zones_and_apps() {
+        let mut e = editor();
+        carry(&mut e, 0, (200, 400));
+        e.click_plan(0, 0, false); // the plus sign keeps what is on screen
+        assert_eq!(e.shelf(0).active, Some(0));
+        // The second one starts as a copy, and changing it does not touch the first.
+        e.click_plan(0, 1, false);
+        carry(&mut e, 0, (800, 400));
+        carry(&mut e, 1, (200, 400));
+        let second = state(&e);
+        assert_eq!(second, (vec![Some(2), Some(1), None], 2));
+        e.click_plan(0, 0, false);
+        assert_eq!(state(&e), (vec![Some(1), None, None], 2));
+        e.click_plan(0, 1, false);
+        assert_eq!(state(&e), second, "the changes were not lost on the way");
+        // Another drawing in the first one.
+        e.click_plan(0, 0, false);
+        e.views[0].model.clear_all();
+        e.click_plan(0, 1, false);
+        assert_eq!(state(&e), second);
+        e.click_plan(0, 0, false);
+        assert_eq!(state(&e), (vec![None, None, None], 0));
+    }
+
+    #[test]
+    fn deleting_a_plan_leaves_the_screen_alone() {
+        let mut e = editor();
+        e.click_plan(0, 0, false);
+        e.click_plan(0, 0, true);
+        assert_eq!((e.shelf(0).active, state(&e).1), (None, 2));
+        assert!(e.shelf(0).is_empty());
+        // Saving without any plan makes the first one, so nothing is ever lost.
+        let saved = e.finished();
+        let shelf = &saved.jetplans["M"];
+        assert_eq!(shelf.active, Some(0));
+        assert_eq!(shelf.current().unwrap().zones, saved.monitors["M"].zones);
+    }
+
+    #[test]
+    fn the_folder_opens_and_closes_with_the_mouse() {
+        let mut e = editor();
+        open_island(&mut e, 0);
+        let folder = e.arrangement(0).folder.center();
+        mouse(&mut e, folder, false, false);
+        assert!(e.views[0].island.folder && e.app_at(0).is_none());
+        e.views[0].island.swap = 1.0;
+        // On the way to the boxes it stays open.
+        let first = e.arrangement(0).plans[0].center();
+        mouse(&mut e, first, false, false);
+        assert_eq!(e.plan_at(0), Some((0, false)));
+        e.press(HWND::default(), first.0, first.1, false);
+        assert_eq!(e.shelf(0).active, Some(0));
+        // Out of the island, the apps are back.
+        mouse(&mut e, (500, 700), false, false);
+        assert!(!e.views[0].island.folder);
+    }
+
+    #[test]
+    fn a_first_plan_without_apps_gets_them() {
+        let mut e = editor();
+        e.click_plan(0, 0, false);
+        carry(&mut e, 0, (200, 400));
+        e.click_plan(0, 1, false);
+        carry(&mut e, 0, (800, 400));
+        e.click_plan(0, 0, false);
+        assert_eq!(ids(&e), [Some(1), None, None]);
+        // From then on, the plus sign leaves the one in use as it was saved.
+        carry(&mut e, 0, (800, 400));
+        e.click_plan(0, 2, false);
+        e.click_plan(0, 0, false);
+        assert_eq!(ids(&e), [Some(1), None, None]);
+    }
+
+    #[test]
+    fn each_display_has_its_own_plans() {
+        let mut e = editor();
+        let mut second = editor().views.remove(0);
+        second.monitor.key = "N".into();
+        e.views.push(second);
+        e.shelves.insert("N".into(), Shelf::default());
+        let slot = |key: &str, id| {
+            Some(Slot {
+                key: key.into(),
+                id,
+            })
+        };
+        e.apps[0].slot = slot("M", 1);
+        e.apps[1].slot = slot("N", 1);
+        e.click_plan(0, 0, false);
+        assert_eq!(
+            e.shelf(1),
+            &Shelf::default(),
+            "the other folder is still empty"
+        );
+        e.click_plan(1, 0, false);
+        let programs = |e: &Editor, i| {
+            let apps = &e.shelf(i).current().unwrap().apps;
+            apps.iter().map(|s| s.program.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (programs(&e, 0), programs(&e, 1)),
+            (vec!["one.exe".into()], vec!["two.exe".into()])
+        );
+        // Another plan on the first display takes the app of the second one...
+        e.click_plan(0, 1, false);
+        e.apps[1].slot = slot("M", 2);
+        e.apps[0].slot = None;
+        e.views[1].initial_seats.clear();
+        e.click_plan(0, 0, false);
+        assert_eq!(e.apps[0].slot, slot("M", 1));
+        assert_eq!(e.views[1].model.panes.len(), 2, "its zones do not change");
+        e.click_plan(0, 1, false);
+        assert_eq!(e.apps[1].slot, slot("M", 2));
+        // ...without erasing it from the plan it has there.
+        let saved = e.finished();
+        assert_eq!(saved.jetplans["N"].current().unwrap().apps.len(), 1);
+        assert_eq!(saved.jetplans["M"].active, Some(1));
+    }
+
+    #[test]
+    fn the_folder_shows_what_is_on_screen() {
+        let mut e = editor();
+        e.click_plan(0, 0, false);
+        e.click_plan(0, 1, false);
+        e.views[0].model.clear_all();
+        let zones: Vec<usize> = (e.shown_shelf(0).list.iter().flatten())
+            .map(|p| p.zones.len())
+            .collect();
+        assert_eq!(zones, [2, 0]);
+        assert_eq!(
+            e.shelf(0).current().unwrap().zones.len(),
+            2,
+            "not saved yet"
+        );
     }
 }

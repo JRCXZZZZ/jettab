@@ -90,7 +90,7 @@ fn animated(m: &Monitor, l: &mut Canvas) -> bool {
         // 2 = PW_RENDERFULLCONTENT: without it, DirectX wallpapers come out black.
         let good = unsafe { PrintWindow(h, capture.hdc, PRINT_WINDOW_FLAGS(2)).as_bool() };
         if good && !capture.all_black() {
-            capture.copy_to(l.hdc, r.izq - m.total.izq, r.top - m.total.top);
+            capture.copy_to(l.hdc, r.left - m.total.left, r.top - m.total.top);
             painted = true;
         }
     }
@@ -131,7 +131,7 @@ fn place_image(
 ) -> Vec<Rect> {
     let own = Rect::new(0, 0, total.width(), total.height());
     let center_in = |frame: Rect, w: i32, h: i32| {
-        let x = frame.izq + (frame.width() - w) / 2;
+        let x = frame.left + (frame.width() - w) / 2;
         let y = frame.top + (frame.height() - h) / 2;
         Rect::new(x, y, x + w, y + h)
     };
@@ -157,13 +157,13 @@ fn place_image(
             let mut u = total;
             for m in every {
                 u = Rect::new(
-                    u.izq.min(m.total.izq),
+                    u.left.min(m.total.left),
                     u.top.min(m.total.top),
-                    u.der.max(m.total.der),
+                    u.right.max(m.total.right),
                     u.bottom.max(m.total.bottom),
                 );
             }
-            vec![scale_to(u.shift_by(-total.izq, -total.top), true)]
+            vec![scale_to(u.shift_by(-total.left, -total.top), true)]
         }
         _ => vec![scale_to(own, true)],
     }

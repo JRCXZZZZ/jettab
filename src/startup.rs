@@ -40,9 +40,9 @@ pub fn light_taskbar() -> bool {
     r == ERROR_SUCCESS && v == 1
 }
 
-pub fn set_enabled(si: bool) -> bool {
+pub fn set_enabled(on: bool) -> bool {
     unsafe {
-        if !si {
+        if !on {
             return RegDeleteKeyValueW(HKEY_CURRENT_USER, PATH, NAME) == ERROR_SUCCESS;
         }
         let Ok(exe) = std::env::current_exe() else {

@@ -2,7 +2,9 @@
 //! that arrangement. It goes away as soon as you choose or click somewhere else.
 
 use crate::canvas::{Canvas, Weight};
+use crate::curtain;
 use crate::island;
+use crate::menu;
 use crate::monitors::Monitor;
 use crate::plans::{self, Shelf, State};
 use crate::style;
@@ -15,11 +17,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const MSG_PLAN: u32 = WM_APP + 40;
+/// The switch changed: 1 to minimize the apps of the plan you leave, 0 to close them.
+pub const MSG_MINIMIZE: u32 = WM_APP + 41;
 const CLASS: PCWSTR = w!("JetTabSwitcher");
 const PAD: f32 = 20.0;
 const BOX: (f32, f32) = (150.0, 104.0);
 const GAP: f32 = 14.0;
 const TOP: f32 = 58.0;
+/// Where the switch starts, and the room for it and its text.
+const SWITCH: (f32, f32) = (176.0, 216.0);
 
 struct Switcher {
     hwnd: HWND,
@@ -30,9 +36,10 @@ struct Switcher {
     size: (i32, i32),
     /// Display whose plans are shown, and its width and height.
     monitor: String,
-    shape: (i32, i32),
+    area: Rect,
     shelf: Shelf,
     selected: Option<usize>,
+    minimize: bool,
 }
 
 thread_local! {
@@ -72,7 +79,13 @@ fn box_at(i: usize, k: f32) -> Rect {
     Rect::new(px(x), px(TOP), px(x + BOX.0), px(TOP + BOX.1))
 }
 
-pub fn open(main_window: HWND, monitor: &Monitor, shelf: Shelf) {
+/// The switch and its text, at scale `k`.
+fn switch_area(k: f32) -> Rect {
+    let px = |v: f32| (v * k).round() as i32;
+    Rect::new(px(SWITCH.0), px(14.0), px(SWITCH.0 + SWITCH.1), px(46.0))
+}
+
+pub fn open(main_window: HWND, monitor: &Monitor, shelf: Shelf, minimize: bool) {
     close();
     let k = monitor.scale;
     let px = |v: f32| (v * k).round() as i32;
@@ -104,7 +117,8 @@ pub fn open(main_window: HWND, monitor: &Monitor, shelf: Shelf) {
         scale: k,
         size: (width, height),
         monitor: monitor.key.clone(),
-        shape: (monitor.work.width(), monitor.work.height()),
+        area: monitor.work,
+        minimize,
         selected: shelf.active,
         shelf,
     };
@@ -161,6 +175,13 @@ impl Switcher {
         (0..plans::MAX).find(|i| inside(i) && self.there(*i))
     }
 
+    fn flip(&mut self) {
+        self.minimize = !self.minimize;
+        self.paint();
+        let on = WPARAM(usize::from(self.minimize));
+        let _ = unsafe { PostMessageW(self.main_window, MSG_MINIMIZE, on, LPARAM(0)) };
+    }
+
     fn paint(&self) {
         // Drawn several times bigger and then reduced, so curves and letters are smooth.
         let times = if self.scale < 1.75 { 3 } else { 2 };
@@ -196,6 +217,20 @@ impl Switcher {
         };
         let wide = l.measure(hint, 13.0 * k, Weight::Bold);
         write(hint, l.width - left - wide - px(4.0), 13.0, style::GRAY);
+        let area = switch_area(k);
+        let (x, y) = (area.left, area.center().1);
+        let r = Rect::new(x, y - px(10.0), x + px(38.0), y + px(10.0));
+        menu::switch(l, r, k, self.minimize, false);
+        // Bold only when it is going to close them, to call attention.
+        let (text, weight) = if self.minimize {
+            ("Minimize the old plan", Weight::Normal)
+        } else {
+            ("Close the old plan", Weight::Bold)
+        };
+        let x = r.right + px(8.0);
+        let end = x + l.measure(text, 13.0 * k, weight) + px(4.0);
+        let r = Rect::new(x, area.top, end, area.bottom);
+        l.text(text, r, 13.0 * k, weight, style::WHITE);
         for i in 0..plans::MAX {
             let r = box_at(i, k);
             let plan = self.shelf.list.get(i).and_then(|p| p.as_ref());
@@ -205,14 +240,20 @@ impl Switcher {
                 adds: false,
             };
             let f = if plan.is_some() { 1.0 } else { 0.4 };
-            plans::draw(l, r, k, plan, self.shape, state, f);
+            let shape = (self.area.width(), self.area.height());
+            plans::draw(l, r, k, plan, shape, state, f);
             let name = Rect::new(r.left, r.bottom + px(8.0), r.right, r.bottom + px(34.0));
             let color = if plan.is_some() {
                 style::WHITE
             } else {
                 0x66FF_FFFF
             };
-            l.text(&(i + 1).to_string(), name, 17.0 * k, Weight::Bold, color);
+            let number = (i + 1).to_string();
+            let label = match plan.filter(|p| !p.name.is_empty()) {
+                Some(p) => format!("{number}  {}", p.name),
+                None => number,
+            };
+            l.text(&label, name, 15.0 * k, Weight::Bold, color);
         }
     }
 }
@@ -220,10 +261,12 @@ impl Switcher {
 fn choose(i: Option<usize>) {
     let chosen = with_state(|s| {
         i.filter(|i| s.there(*i))
-            .map(|i| (s.main_window, s.monitor.clone(), i))
+            .map(|i| (s.main_window, s.monitor.clone(), s.area, i))
     });
-    if let Some(Some((main_window, monitor, i))) = chosen {
+    if let Some(Some((main_window, monitor, area, i))) = chosen {
         CHOICE.set(Some((monitor, i)));
+        // With the list still there, so it fades away together with the old plan.
+        curtain::cover(area);
         close();
         let _ = unsafe { PostMessageW(main_window, MSG_PLAN, WPARAM(0), LPARAM(0)) };
     }
@@ -240,7 +283,15 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 }
             });
         }
-        WM_LBUTTONUP => choose(with_state(|s| s.at(x, y)).flatten()),
+        WM_LBUTTONUP => {
+            let on_switch = |s: &Switcher| switch_area(s.scale).contains(x, y);
+            if with_state(|s| on_switch(s).then(|| s.flip()))
+                .flatten()
+                .is_none()
+            {
+                choose(with_state(|s| s.at(x, y)).flatten());
+            }
+        }
         // With Alt still down the numbers arrive as "system" keys.
         WM_KEYDOWN | WM_SYSKEYDOWN => match VIRTUAL_KEY(w.0 as u16) {
             VIRTUAL_KEY(n @ 0x31..=0x39) => choose(Some(usize::from(n - 0x31))),

@@ -299,7 +299,7 @@ impl Menu {
 }
 
 /// A small on/off switch. `inverted` is for rows that are already white.
-fn switch(l: &Canvas, r: Rect, k: f32, active: bool, inverted: bool) {
+pub fn switch(l: &Canvas, r: Rect, k: f32, active: bool, inverted: bool) {
     let (ink, paper) = if inverted {
         (style::BLACK, style::WHITE)
     } else {

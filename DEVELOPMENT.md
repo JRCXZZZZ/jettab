@@ -67,6 +67,7 @@ Settings files written with the old Spanish names still work.
 | `engine.rs` | Decides which window goes in which zone |
 | `winctl.rs` | Recognizes and moves windows of other programs |
 | `menu.rs` | The menu next to the clock |
+| `curtain.rs` | The fade when changing from one plan to another |
 | `motion.rs` | The animation when a zone is added or removed |
 | `overlay.rs` | The zones shown while dragging with Shift |
 | `shortcuts.rs` | Reads the shortcuts from the settings |

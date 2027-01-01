@@ -6,13 +6,22 @@ use crate::winctl;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::Path;
 use std::rc::Rc;
-use windows::core::{GUID, HSTRING, PCWSTR};
+use windows::core::{w, GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, SIZE};
 use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::PropertiesSystem::*;
 use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+/// Where Windows keeps the apps that open by their id instead of by their file.
+const BY_ID: &str = "shell:AppsFolder\\";
+
+/// The program that shows the windows of store apps.
+const HOST: &str = "\\applicationframehost.exe";
 
 /// Name and icon.
 type Identity = (String, Option<Rc<Icon>>);
@@ -23,6 +32,8 @@ pub struct App {
     pub icon: Option<Rc<Icon>>,
     /// What identifies the program from one day to the next.
     pub program: String,
+    /// What to run to open it again.
+    pub path: String,
     /// Zone it is in, or the one you just gave it.
     pub slot: Option<Slot>,
 }
@@ -49,6 +60,7 @@ pub fn list_all(ignore: &[String], slot: impl Fn(HWND) -> Option<Slot>) -> Vec<A
                 name,
                 icon,
                 program: program(h),
+                path: path(h),
                 slot: slot(h),
             }
         })
@@ -81,9 +93,9 @@ fn readable(title: &str) -> Option<String> {
 fn origin(h: HWND) -> (String, bool) {
     let path = winctl::exe_path(h);
     // Store apps share one host program; their id tells them apart.
-    let is_store = path.to_lowercase().ends_with("\\applicationframehost.exe");
+    let is_store = path.to_lowercase().ends_with(HOST);
     let source = match store_id(h).filter(|_| is_store) {
-        Some(id) => format!("shell:AppsFolder\\{id}"),
+        Some(id) => format!("{BY_ID}{id}"),
         None => path,
     };
     (source, is_store)
@@ -99,6 +111,71 @@ pub fn program(h: HWND) -> String {
         source.rsplit('\\').next().unwrap_or_default()
     };
     name.to_lowercase()
+}
+
+/// What to run to open the program again.
+pub fn path(h: HWND) -> String {
+    let (source, _) = origin(h);
+    // Windows does not let the files of a package run on their own.
+    if source.to_lowercase().contains("\\windowsapps\\") {
+        if let Some(id) = winctl::package_id(h) {
+            return format!("{BY_ID}{id}");
+        }
+    }
+    source
+}
+
+/// What can really be run for a path saved some days ago. `None` if it is not there.
+pub fn openable(path: &str) -> Option<String> {
+    if path.starts_with(BY_ID) {
+        return Some(path.into());
+    }
+    let file = Path::new(path);
+    if !path.to_lowercase().ends_with(".exe") || path.to_lowercase().ends_with(HOST) {
+        return None;
+    }
+    if file.is_file() {
+        return Some(path.into());
+    }
+    // Some programs live in a folder with their version, like "app-1.2", and every update
+    // brings another one: use the newest.
+    let folder = file.parent()?;
+    let base = |name: &str| {
+        let digit = name.find(|c: char| c.is_ascii_digit())?;
+        Some(name[..digit].to_lowercase())
+    };
+    let own = base(folder.file_name()?.to_str()?)?;
+    let others = folder.parent()?.read_dir().ok()?.flatten();
+    others
+        .filter(|f| f.file_name().to_str().and_then(base).as_ref() == Some(&own))
+        .map(|f| f.path().join(file.file_name().unwrap_or_default()))
+        .filter(|f| f.is_file())
+        .max_by_key(|f| f.metadata().and_then(|m| m.modified()).ok())
+        .and_then(|f| Some(f.to_str()?.to_string()))
+}
+
+/// Opens programs, one after another. In its own thread: Windows may take seconds, or stop
+/// to ask for permission.
+pub fn open(paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        for path in paths {
+            let folder = Path::new(&path).parent().and_then(|p| p.to_str());
+            let folder = folder.filter(|_| !path.starts_with(BY_ID)).unwrap_or("");
+            ShellExecuteW(
+                HWND::default(),
+                w!("open"),
+                &HSTRING::from(&path),
+                PCWSTR::null(),
+                &HSTRING::from(folder),
+                SW_SHOWNORMAL,
+            );
+        }
+        CoUninitialize();
+    });
 }
 
 fn identity(h: HWND) -> Identity {
@@ -198,5 +275,32 @@ mod tests {
         assert_eq!(readable(""), None);
         assert_eq!(readable("\u{1f98b} My server"), Some("My server".into()));
         assert_eq!(readable("Música ñ 1"), Some("Música ñ 1".into()));
+    }
+
+    #[test]
+    fn programs_are_found_after_an_update() {
+        let d = std::env::temp_dir().join(format!("jettab-apps-{}", std::process::id()));
+        let file = |folder: &str, name: &str| {
+            let f = d.join(folder).join(name);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, "").unwrap();
+            f.to_str().unwrap().to_string()
+        };
+        let there = file("app-2.0", "chat.exe");
+        file("other", "chat.exe");
+        let old = d.join("app-1.0").join("chat.exe");
+        assert_eq!(openable(&there).as_ref(), Some(&there));
+        assert_eq!(openable(old.to_str().unwrap()), Some(there));
+        // Another program with the same file name is not it.
+        assert_eq!(
+            openable(d.join("tool").join("chat.exe").to_str().unwrap()),
+            None
+        );
+        // Only programs, and never the host of the store apps.
+        assert_eq!(openable(&file("app-2.0", "notes.txt")), None);
+        assert_eq!(openable(&file("app-2.0", "ApplicationFrameHost.exe")), None);
+        assert_eq!(openable(""), None);
+        assert!(openable("shell:AppsFolder\\Some.App!App").is_some());
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

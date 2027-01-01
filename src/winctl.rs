@@ -4,8 +4,9 @@ use crate::monitors::{from_rect, text};
 use crate::zones::Rect;
 use std::ffi::c_void;
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -45,6 +46,20 @@ pub fn exe_path(h: HWND) -> String {
         }
     }
     String::from_utf16_lossy(&b[..n as usize])
+}
+
+/// Id of a program that was installed as a package, such as those of the store.
+pub fn package_id(h: HWND) -> Option<String> {
+    let mut pid = 0;
+    let mut b = [0u16; 256];
+    let mut n = b.len() as u32;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let r = GetApplicationUserModelId(p, &mut n, PWSTR(b.as_mut_ptr()));
+        let _ = CloseHandle(p);
+        r.is_ok().then(|| text(&b))
+    }
 }
 
 /// Name of the program, in lowercase: "notepad.exe".
@@ -220,6 +235,16 @@ pub fn move_to(h: HWND, target: Rect) -> bool {
         }
     }
     true
+}
+
+/// Without waiting for the program, which may be busy.
+pub fn minimize(h: HWND) {
+    let _ = unsafe { ShowWindowAsync(h, SW_SHOWMINNOACTIVE) };
+}
+
+/// The same as its X button: the program can still ask to save your work.
+pub fn close(h: HWND) {
+    let _ = unsafe { PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0)) };
 }
 
 /// Puts it in front of the others without taking the keyboard from the one in use.

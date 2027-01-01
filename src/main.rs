@@ -10,6 +10,7 @@ mod apps;
 mod background;
 mod canvas;
 mod config;
+mod curtain;
 mod editor;
 mod engine;
 mod island;
@@ -63,6 +64,7 @@ const EXIT: usize = 5;
 const ISLAND: usize = 6;
 const HELP: usize = 7;
 const PLANS: usize = 8;
+const OPEN_APPS: usize = 9;
 const ARROW: usize = 10; // 10..=13
 const ZONE: usize = 20; // 21..=29
 const GAP: usize = menu::FIRST_CHOICE; // 100 + pixels
@@ -124,6 +126,7 @@ fn main() {
         menu::register_class();
         placer::register_class();
         switcher::register_class();
+        curtain::register_class();
         let module = GetModuleHandleW(None).unwrap_or_default();
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(window_proc),
@@ -180,6 +183,9 @@ fn main() {
         if automatic {
             with_state(Engine::arrange_all);
         }
+        if with_state(Engine::learn) == Some(true) {
+            save();
+        }
         if with_state(|m| m.no_zones()) == Some(true) {
             notify(MSG_OPEN_EDITOR, 0, 0);
         }
@@ -235,8 +241,8 @@ fn handle_window(event: u32, h: HWND) {
                 timer(TIMER_PENDING, 30);
             }
         }
-        EVENT_OBJECT_DESTROY => {
-            with_state(|m| m.disappears(h));
+        EVENT_OBJECT_DESTROY if with_state(|m| m.disappears(h)) == Some(true) => {
+            timer(TIMER_PENDING, 30);
         }
         _ => {}
     }
@@ -374,9 +380,15 @@ fn set_tray_icon(action: NOTIFY_ICON_MESSAGE, balloon: Option<&str>) {
 
 fn menu_rows() -> Vec<menu::Row> {
     use menu::Row;
-    let Some((auto, gap, help, keys)) = with_state(|m| {
+    let Some((auto, gap, help, open, keys)) = with_state(|m| {
         let c = &m.cfg;
-        (c.automatic, c.gap, c.show_help, c.shortcuts.clone())
+        (
+            c.automatic,
+            c.gap,
+            c.show_help,
+            c.open_apps,
+            c.shortcuts.clone(),
+        )
     }) else {
         return Vec::new();
     };
@@ -399,6 +411,7 @@ fn menu_rows() -> Vec<menu::Row> {
             String::new(),
             startup::enabled(),
         ),
+        Row::Switch(OPEN_APPS, "Plans open apps", String::new(), open),
         Row::Switch(HELP, "Show help panel", String::new(), help),
         Row::Action(EXIT, "Exit", String::new()),
     ]
@@ -436,8 +449,10 @@ fn open_switcher() {
     }
     // The plans are those of the display where the mouse is.
     if let Some((here, _)) = monitor_here() {
-        let shelf = with_state(|m| m.cfg.jetplans.get(&here.key).cloned());
-        switcher::open(MAIN.get(), &here, shelf.flatten().unwrap_or_default());
+        let (shelf, minimize) =
+            with_state(|m| (m.cfg.jetplans.get(&here.key).cloned(), m.cfg.minimize))
+                .unwrap_or((None, true));
+        switcher::open(MAIN.get(), &here, shelf.unwrap_or_default(), minimize);
     }
 }
 
@@ -508,6 +523,10 @@ fn execute(order: usize) {
             with_state(|m| m.cfg.show_help = !m.cfg.show_help);
             save();
         }
+        OPEN_APPS => {
+            with_state(|m| m.cfg.open_apps = !m.cfg.open_apps);
+            save();
+        }
         STARTUP => {
             if !startup::set_enabled(!startup::enabled()) {
                 message("Windows did not allow changing the startup setting.");
@@ -571,11 +590,24 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 );
             }
         }
+        switcher::MSG_MINIMIZE => {
+            with_state(|m| m.cfg.minimize = w.0 != 0);
+            save();
+        }
         switcher::MSG_PLAN => {
             if let Some((monitor, plan)) = switcher::take_choice() {
-                let failed = with_state(|m| m.use_plan(&monitor, plan)).unwrap_or_default();
+                let r = with_state(|m| m.use_plan(&monitor, plan));
+                curtain::reveal();
+                let (failed, lost) = r.unwrap_or_default();
+                SetTimer(h, TIMER_PENDING, 30, None);
                 save();
-                tell_failed(failed);
+                if lost.is_empty() {
+                    tell_failed(failed);
+                } else {
+                    let names = lost.join(", ").replace(".exe", "");
+                    let t = format!("Open {names} once, and next time the plan will do it.");
+                    set_tray_icon(NIM_MODIFY, Some(&t));
+                }
             }
         }
         placer::MSG_PLACED => {

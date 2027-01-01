@@ -69,6 +69,10 @@ pub struct Config {
     pub shortcuts: Shortcuts,
     /// Instructions and buttons of the screens that cover everything.
     pub show_help: bool,
+    /// Whether choosing a plan opens its apps that are closed.
+    pub open_apps: bool,
+    /// What happens to the apps of a plan when you change to another: minimized, or closed.
+    pub minimize: bool,
     pub island: Placement,
     /// Programs that are never touched, for example "game.exe".
     #[serde(alias = "ignorar")]
@@ -92,6 +96,8 @@ impl Default for Config {
             gap: 8,
             shortcuts: Shortcuts::default(),
             show_help: true,
+            open_apps: true,
+            minimize: true,
             island: Placement::default(),
             ignore: vec!["seelen-ui.exe".into()],
             jetplans: BTreeMap::new(),
@@ -139,7 +145,7 @@ impl Config {
             if shelf.is_empty() {
                 shelf.list[0] = Some(Plan {
                     zones: layout.zones.clone(),
-                    apps: Vec::new(),
+                    ..Default::default()
                 });
                 shelf.active = Some(0);
             }

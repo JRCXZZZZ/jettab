@@ -14,7 +14,7 @@ use crate::model::{Action, Edges, Guide, Model, Pane};
 use crate::monitors::{from_rect, Monitor};
 use crate::motion::{self, Motion};
 use crate::panel;
-use crate::plans::{Open, Plan, Seat, Shelf};
+use crate::plans::{self, Open, Plan, Shelf};
 use crate::style::{self, Content, Look};
 use crate::winctl;
 use crate::zones::{under_point, with_gap, Rect};
@@ -82,6 +82,8 @@ struct Floating {
     app: Option<usize>,
     /// Plan under the mouse, whether the folder is open and which plans there are.
     plan: Option<(usize, bool)>,
+    name: Option<usize>,
+    naming: Option<Naming>,
     folder: bool,
     plans: (Option<usize>, Vec<bool>),
 }
@@ -123,6 +125,14 @@ struct View {
     round: u32,
     /// Apps and zones of this display when the plan was opened.
     initial_seats: Vec<(usize, u32)>,
+}
+
+/// Name of a plan while you write it.
+#[derive(Clone, PartialEq)]
+struct Naming {
+    view: usize,
+    plan: usize,
+    text: String,
 }
 
 type Buttons = Vec<(Rect, Button)>;
@@ -201,6 +211,7 @@ struct Editor {
     initial_shelves: BTreeMap<String, Shelf>,
     /// Zones of the displays that are not plugged in now.
     unplugged: BTreeMap<String, Layout>,
+    naming: Option<Naming>,
 }
 
 thread_local! {
@@ -327,6 +338,7 @@ pub fn open(main_window: HWND, monitors: &[Monitor], cfg: &Config, apps: Vec<App
             initial_shelves: shelves.clone(),
             shelves,
             unplugged: unplugged(&cfg.monitors, monitors),
+            naming: None,
         });
     });
     with_state(|e| (0..e.views.len()).for_each(|i| e.settle(i)));
@@ -442,6 +454,21 @@ impl Editor {
         })
     }
 
+    /// Plan whose name is under the mouse.
+    fn name_at(&self, i: usize) -> Option<usize> {
+        let (x, y) = self.views[i].pointer?;
+        let island = &self.views[i].island;
+        if !island.folder || island.swap < 0.6 || !self.in_island(i, x, y) {
+            return None;
+        }
+        let d = self.arrangement(i);
+        let list = &self.shelf(i).list;
+        (0..d.plans.len()).find(|&p| {
+            let there = list.get(p).is_some_and(|p| p.is_some());
+            there && island::name_area(d.plans[p], &d).contains(x, y)
+        })
+    }
+
     /// Opens or closes each island depending on where the mouse is.
     fn update_islands(&mut self) {
         let carrying = self.carried.as_ref().is_some_and(|l| l.moved);
@@ -449,7 +476,9 @@ impl Editor {
             let inside = self.views[i]
                 .pointer
                 .is_some_and(|(x, y)| self.in_island(i, x, y));
-            // Touching the folder opens it, and it stays open until the mouse leaves.
+            // Touching the folder opens it, and it stays open until the mouse leaves, or
+            // until the name you are writing is ready.
+            let inside = inside || self.naming.as_ref().is_some_and(|n| n.view == i);
             let on_folder = inside
                 && self.views[i].island.t > 0.5
                 && self.views[i]
@@ -698,6 +727,7 @@ impl Editor {
         let window = |a: &App| Open {
             program: a.program.clone(),
             title: winctl::title(a.window),
+            path: a.path.clone(),
         };
         self.apps.iter().map(window).collect()
     }
@@ -719,12 +749,9 @@ impl Editor {
     fn captured(&self, i: usize) -> Plan {
         let before = self.shelf(i).current();
         let open = self.open_windows();
-        let seat = |(a, zone): (usize, u32)| Seat {
-            zone,
-            program: open[a].program.clone(),
-            title: open[a].title.clone(),
-        };
+        let seat = |(a, zone): (usize, u32)| open[a].seat(zone);
         let mut plan = Plan {
+            name: before.map_or(String::new(), |b| b.name.clone()),
             zones: self.views[i].model.zones(),
             apps: before.map_or(Vec::new(), |b| b.apps.clone()),
         };
@@ -757,7 +784,8 @@ impl Editor {
         } else if self.shelf(i).list[p].is_none() {
             // The one in use stays as it was saved: these changes go to the new one. But if
             // it never had apps, it keeps the ones that are in its zones now.
-            let now = self.captured(i);
+            let mut now = self.captured(i);
+            now.name.clear();
             let open = self.open_windows();
             let shelf = self.shelf_mut(i);
             let before = shelf.active.and_then(|a| shelf.list[a].as_mut());
@@ -770,6 +798,34 @@ impl Editor {
         } else if self.shelf(i).active != Some(p) {
             self.keep_changes(i);
             self.show_plan(i, p);
+        }
+    }
+
+    fn start_naming(&mut self, i: usize, p: usize) {
+        if let Some(plan) = &self.shelf(i).list[p] {
+            self.naming = Some(Naming {
+                view: i,
+                plan: p,
+                text: plan.name.clone(),
+            });
+        }
+    }
+
+    /// Keeps the name that was being written.
+    fn end_naming(&mut self) {
+        if let Some(n) = self.naming.take() {
+            if let Some(plan) = &mut self.shelf_mut(n.view).list[n.plan] {
+                plan.name = n.text.trim().to_string();
+            }
+        }
+    }
+
+    fn on_char(&mut self, c: char) {
+        // Our font has no emoji, and those arrive in two halves anyway.
+        if let Some(n) = self.naming.as_mut().filter(|_| !c.is_control()) {
+            if n.text.chars().count() < plans::NAME {
+                n.text.push(c);
+            }
         }
     }
 
@@ -809,6 +865,7 @@ impl Editor {
 
     /// Everything to save when pressing Enter.
     fn finished(&mut self) -> Saved {
+        self.end_naming();
         for i in 0..self.views.len() {
             let drawn = !self.views[i].model.panes.is_empty();
             if self.shelf(i).is_empty() && drawn {
@@ -831,6 +888,7 @@ impl Editor {
         let Some(i) = self.index_of(h) else {
             return Order::Nothing;
         };
+        self.end_naming();
         self.ctrl = ctrl;
         self.last_view = i;
         if !ctrl {
@@ -844,6 +902,10 @@ impl Editor {
             }
             if self.in_island(i, x, y) {
                 self.views[i].pointer = Some((x, y));
+                if let Some(plan) = self.name_at(i) {
+                    self.start_naming(i, plan);
+                    return Order::Nothing;
+                }
                 if let Some((plan, delete)) = self.plan_at(i) {
                     self.click_plan(i, plan, delete);
                     return Order::Nothing;
@@ -945,6 +1007,8 @@ impl Editor {
             button,
             app: self.app_at(i),
             plan: self.plan_at(i),
+            name: self.name_at(i),
+            naming: self.naming.clone().filter(|n| n.view == i),
             folder: self.views[i].island.folder,
             plans: (
                 self.shelf(i).active,
@@ -984,6 +1048,18 @@ impl Editor {
     }
 
     fn on_key(&mut self, vk: VIRTUAL_KEY) -> Order {
+        if let Some(n) = &mut self.naming {
+            // The letters arrive on their own, in `on_char`.
+            match vk {
+                VK_RETURN => self.end_naming(),
+                VK_ESCAPE => self.naming = None,
+                VK_BACK => {
+                    n.text.pop();
+                }
+                _ => {}
+            }
+            return Order::Nothing;
+        }
         let i = self
             .views
             .iter()
@@ -1043,6 +1119,9 @@ impl Editor {
             .pointer
             .filter(|&(x, y)| self.index_of(h).is_some_and(|i| self.in_island(i, x, y)))
         {
+            if self.name_at(self.index_of(h).unwrap_or(0)).is_some() {
+                return IDC_IBEAM;
+            }
             let found = self.arrangement(self.index_of(h).unwrap_or(0));
             let on_app = !v.island.folder && found.cells.iter().any(|c| c.contains(x, y));
             let on_plan = v.island.folder && found.plans.iter().any(|c| c.contains(x, y));
@@ -1114,6 +1193,12 @@ impl Editor {
                         shape: (area.width(), area.height()),
                         swap: self.views[i].island.swap,
                         hovered: self.plan_at(i),
+                        naming: self
+                            .naming
+                            .as_ref()
+                            .filter(|n| n.view == i)
+                            .map(|n| (n.plan, &*n.text)),
+                        over_name: self.name_at(i),
                     },
                 };
                 let (carried, m) = (detail.carried, self.views[i].border());
@@ -1476,6 +1561,12 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             return LRESULT(1);
         }
         WM_KEYDOWN => with_state(|e| e.update(|e| e.on_key(VIRTUAL_KEY(w.0 as u16)))),
+        WM_CHAR => {
+            if let Some(c) = char::from_u32(w.0 as u32) {
+                with_state(|e| e.update(|e| e.on_char(c)));
+            }
+            Some(Order::Nothing)
+        }
         WM_KEYUP if w.0 == usize::from(VK_CONTROL.0) => {
             with_state(|e| e.update(Editor::release_ctrl));
             Some(Order::Nothing)
@@ -1544,6 +1635,7 @@ mod tests {
             name: n.into(),
             icon: None,
             program: format!("{n}.exe"),
+            path: format!("C:\\{n}.exe"),
             slot: None,
         });
         Editor {
@@ -1560,6 +1652,7 @@ mod tests {
             shelves: BTreeMap::from([("M".into(), Shelf::default())]),
             initial_shelves: BTreeMap::from([("M".into(), Shelf::default())]),
             unplugged: BTreeMap::new(),
+            naming: None,
         }
     }
 
@@ -1863,5 +1956,57 @@ mod tests {
             2,
             "not saved yet"
         );
+    }
+
+    #[test]
+    fn plans_get_a_name() {
+        let mut e = editor();
+        e.click_plan(0, 0, false);
+        mouse(&mut e, (500, 30), false, false);
+        e.views[0].island.t = 1.0;
+        let folder = e.arrangement(0).folder.center();
+        mouse(&mut e, folder, false, false);
+        e.views[0].island.swap = 1.0;
+        let d = e.arrangement(0);
+        let name = island::name_area(d.plans[0], &d).center();
+        // The name of an empty box does nothing.
+        let empty = island::name_area(d.plans[1], &d).center();
+        e.press(HWND::default(), empty.0, empty.1, false);
+        assert!(e.naming.is_none());
+
+        let write = |e: &mut Editor, s: &str| s.chars().for_each(|c| e.on_char(c));
+        write(&mut e, "lost");
+        e.press(HWND::default(), name.0, name.1, false);
+        write(&mut e, "Niño 1x\r\u{8}");
+        // Numbers, Backspace and Enter belong to the name, not to the zones.
+        for vk in [VK_BACK, VIRTUAL_KEY(0x31), VK_DELETE, VK_X] {
+            assert!(matches!(e.on_key(vk), Order::Nothing));
+        }
+        // It stays open even if the mouse leaves.
+        mouse(&mut e, (500, 600), false, false);
+        assert!(e.views[0].island.folder);
+        assert!(matches!(e.on_key(VK_RETURN), Order::Nothing));
+        assert_eq!(e.shelf(0).current().unwrap().name, "Niño 1");
+        assert_eq!(e.views[0].model.panes.len(), 2);
+        mouse(&mut e, (500, 601), false, false);
+        assert!(!e.views[0].island.folder);
+
+        // Esc keeps the one it had, and the name survives other changes.
+        e.start_naming(0, 0);
+        write(&mut e, " and many more letters");
+        assert_eq!(e.naming.as_ref().unwrap().text.chars().count(), plans::NAME);
+        assert!(matches!(e.on_key(VK_ESCAPE), Order::Nothing));
+        e.views[0].model.clear_all();
+        e.click_plan(0, 1, false);
+        assert_eq!(e.shelf(0).list[1].as_ref().unwrap().name, "");
+        e.click_plan(0, 0, false);
+        e.views[0].model.clear_all();
+        // Saving without pressing Enter first also keeps it.
+        e.start_naming(0, 1);
+        write(&mut e, "Play");
+        let saved = e.finished();
+        let list = &saved.jetplans["M"].list;
+        let names: Vec<&str> = list.iter().flatten().map(|p| &*p.name).collect();
+        assert_eq!(names, ["Niño 1", "Play"]);
     }
 }

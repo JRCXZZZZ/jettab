@@ -379,6 +379,8 @@ impl Placer {
                 plans: &[],
                 active: None,
                 shape: (1, 1),
+                naming: None,
+                over_name: None,
                 swap: 0.0,
                 hovered: None,
             },

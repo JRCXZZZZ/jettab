@@ -9,10 +9,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const MAX: usize = 4;
+/// Letters that fit under the box of a plan.
+pub const NAME: usize = 14;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Plan {
+    /// The one you gave it. Empty = "Plan 1", "Plan 2"...
+    pub name: String,
     pub zones: Vec<Zone>,
     pub apps: Vec<Seat>,
 }
@@ -78,12 +82,14 @@ pub fn split(joint: &[Option<Joint>], active: Option<usize>) -> BTreeMap<String,
         for (key, layout) in plan.monitors.iter().filter(|m| !m.1.zones.is_empty()) {
             let seats = plan.apps.iter().filter(|s| s.monitor == *key);
             let part = Plan {
+                name: String::new(),
                 zones: layout.zones.clone(),
                 apps: seats
                     .map(|s| Seat {
                         zone: s.zone,
                         program: s.program.clone(),
                         title: s.title.clone(),
+                        path: String::new(),
                     })
                     .collect(),
             };
@@ -110,15 +116,39 @@ pub struct Seat {
     pub zone: u32,
     pub program: String,
     pub title: String,
+    /// What to run to open it when it is closed.
+    pub path: String,
 }
 
 /// An open window, as far as plans care.
 pub struct Open {
     pub program: String,
     pub title: String,
+    pub path: String,
+}
+
+impl Open {
+    /// This window, sitting in a zone.
+    pub fn seat(&self, zone: u32) -> Seat {
+        Seat {
+            zone,
+            program: self.program.clone(),
+            title: self.title.clone(),
+            path: self.path.clone(),
+        }
+    }
 }
 
 impl Plan {
+    /// What to call it on screen, being number `i`.
+    pub fn label(&self, i: usize) -> String {
+        if self.name.is_empty() {
+            format!("Plan {}", i + 1)
+        } else {
+            self.name.clone()
+        }
+    }
+
     fn has_zone(&self, zone: u32) -> bool {
         self.zones.iter().any(|z| z.id == zone)
     }
@@ -126,6 +156,34 @@ impl Plan {
     /// Zone of each open window, in the same order. First the ones whose title matches
     /// too, then any window of the same program.
     pub fn seats(&self, open: &[Open]) -> Vec<Option<u32>> {
+        self.matches(open).0
+    }
+
+    /// The seats that nobody took: their apps are closed.
+    pub fn missing(&self, open: &[Open]) -> Vec<Seat> {
+        let taken = self.matches(open).1;
+        let free = self.apps.iter().zip(taken).filter(|(_, taken)| !taken);
+        free.map(|(s, _)| s.clone())
+            .filter(|s| self.has_zone(s.zone))
+            .collect()
+    }
+
+    /// Notes where the open programs are, to open them another day. Returns whether
+    /// there was something new.
+    pub fn learn(&mut self, open: &[Open]) -> bool {
+        let mut news = false;
+        for s in &mut self.apps {
+            let now = open.iter().find(|o| o.program == s.program);
+            if let Some(o) = now.filter(|o| !o.path.is_empty() && o.path != s.path) {
+                s.path.clone_from(&o.path);
+                news = true;
+            }
+        }
+        news
+    }
+
+    /// Zone of each window, and which seats are taken.
+    fn matches(&self, open: &[Open]) -> (Vec<Option<u32>>, Vec<bool>) {
         let mut found: Vec<Option<u32>> = vec![None; open.len()];
         let mut taken = vec![false; self.apps.len()];
         for exact in [true, false] {
@@ -141,7 +199,7 @@ impl Plan {
                 }
             }
         }
-        found
+        (found, taken)
     }
 
     /// Changes the seats to those of the windows that are open now. Programs that are
@@ -238,8 +296,10 @@ mod tests {
             zone: s.0,
             program: s.1.into(),
             title: s.2.into(),
+            path: String::new(),
         };
         Plan {
+            name: String::new(),
             zones: vec![zone(1), zone(2)],
             apps: seats.iter().map(seat).collect(),
         }
@@ -249,6 +309,7 @@ mod tests {
         let one = |o: &(&str, &str)| Open {
             program: o.0.into(),
             title: o.1.into(),
+            path: format!("C:\\{}", o.0),
         };
         list.iter().map(one).collect()
     }
@@ -314,5 +375,34 @@ mod tests {
         let now = b.current().unwrap();
         assert_eq!((now.zones[0].id, now.apps.len()), (6, 1));
         assert_eq!(now.apps[0].program, "music");
+    }
+
+    #[test]
+    fn closed_apps_are_missing() {
+        let mut p = plan(&[(1, "web", "Mail"), (2, "music", "Song"), (9, "old", "")]);
+        let names = |p: &Plan, list| {
+            let all = p.missing(&open(list)).into_iter();
+            all.map(|s| s.program).collect::<Vec<_>>()
+        };
+        // The one whose zone is gone is not opened.
+        assert_eq!(names(&p, &[]), ["web", "music"]);
+        assert_eq!(names(&p, &[("web", "News")]), ["music"]);
+        assert!(names(&p, &[("web", "News"), ("music", "x")]).is_empty());
+        // Two windows of one program and only one is open: the other is missing.
+        let two = plan(&[(1, "web", "Mail"), (2, "web", "Music")]);
+        assert_eq!(names(&two, &[("web", "Music")]), ["web"]);
+        assert_eq!(two.missing(&open(&[("web", "Music")]))[0].title, "Mail");
+
+        assert!(p.learn(&open(&[("web", "News")])));
+        assert_eq!((&*p.apps[0].path, &*p.apps[1].path), ("C:\\web", ""));
+        assert!(!p.learn(&open(&[("web", "News")])), "nothing new");
+    }
+
+    #[test]
+    fn names() {
+        let mut p = plan(&[]);
+        assert_eq!(p.label(1), "Plan 2");
+        p.name = "Study".into();
+        assert_eq!(p.label(1), "Study");
     }
 }

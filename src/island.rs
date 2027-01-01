@@ -21,7 +21,9 @@ const TEXT_CLOSED: &str = "JetDeck";
 const FOLDER: &str = "JetPlans";
 const HINT: &str = "Drag an app to a zone, or click it to use the selected or next free one";
 const HINT_NO_ZONES: &str = "First, draw a zone with Ctrl + drag";
-const HINT_PLANS: &str = "Click a plan to use it  ·  + keeps what you see in a new one";
+const HINT_PLANS: &str =
+    "Click a plan to use it  ·  Click its name to change it  ·  + saves a new one";
+const HINT_NAME: &str = "Type a name and press Enter";
 
 /// Space between the island and the edge of the screen.
 const MARGIN: f32 = 12.0;
@@ -381,6 +383,17 @@ pub struct Folder<'a> {
     pub swap: f32,
     /// Plan under the mouse, and whether it is over its delete button.
     pub hovered: Option<(usize, bool)>,
+    /// Plan that is getting a name, and what is written so far.
+    pub naming: Option<(usize, &'a str)>,
+    /// Plan whose name is under the mouse.
+    pub over_name: Option<usize>,
+}
+
+/// Where the name of a plan goes, under its box.
+pub fn name_area(plan: Rect, d: &Arrangement) -> Rect {
+    let px = |v: f32| (v * d.k).round() as i32;
+    let (top, bottom) = (plan.bottom + px(3.0), plan.bottom + px(23.0));
+    Rect::new(plan.left - px(2.0), top, plan.right + px(2.0), bottom)
 }
 
 /// The small button that deletes a plan, in the corner of its box.
@@ -468,11 +481,18 @@ pub fn paint(l: &Canvas, d: &Arrangement, t: f32, x: &Detail) {
             let f = boxes * opened.min(1.0);
             let grown = shrunk(*r, 0.85 + 0.15 * boxes);
             plans::draw(l, grown, k, plan, x.folder.shape, state, f);
-            let name = Rect::new(r.left, r.bottom + px(3.0), r.right, r.bottom + px(23.0));
-            let (text, color) = match plan {
-                Some(_) => (format!("Plan {}", i + 1), style::WHITE),
-                None => ("Save here".to_string(), 0xB3FF_FFFF),
+            let name = name_area(*r, d);
+            let naming = x.folder.naming.filter(|n| n.0 == i);
+            let (text, color) = match (naming, plan) {
+                (Some((_, text)), _) => (format!("{text}|"), style::BLACK),
+                (_, Some(plan)) => (plan.label(i), style::WHITE),
+                _ => ("Save here".to_string(), 0xB3FF_FFFF),
             };
+            if naming.is_some() {
+                l.fill(name, 6.0 * k, fade(style::WHITE, f));
+            } else if x.folder.over_name == Some(i) {
+                l.fill(name, 6.0 * k, fade(0x38FF_FFFF, f));
+            }
             l.text(&text, name, 13.0 * k, Weight::Bold, fade(color, f));
             if let (Some(_), Some((_, over))) = (plan, hovered) {
                 let b = delete_button(*r, d);
@@ -534,6 +554,7 @@ pub fn paint(l: &Canvas, d: &Arrangement, t: f32, x: &Detail) {
             ..d.bounds
         };
         let (s, f) = match (x.folder.swap >= 0.5, x.has_zones) {
+            (true, _) if x.folder.naming.is_some() => (HINT_NAME, boxes),
             (true, _) => (HINT_PLANS, boxes),
             (false, true) => (HINT, apps),
             (false, false) => (HINT_NO_ZONES, apps),
